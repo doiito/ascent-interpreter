@@ -6,7 +6,7 @@
 
 使用 Linux x86-64 或 AArch64、Rust 与 Cargo 1.98.1、edition 2024、resolver 3、GCC 和 G++ 14.2.0、Python 3.11 及以上。每工作树独立 target，编译并发为 2，持久盘临时目录至少留 20 GiB。原生工具链从 PATH 或 `ASCENT_GCC_BIN` 确定。交叉工具链从 `ASCENT_ARM64_PREFIX` 或 PATH 确定，要求 GCC 与 G++ 14.2.0，目标为 aarch64-linux-musl。
 
-首次准备依赖运行 `cargo fetch --locked`。正式检查使用锁文件及本地缓存。交叉构建另需 Rust 的 `aarch64-unknown-linux-musl` 目标。CI 在 Linux x64 主机上执行原生套件，并用 Rust 自带的 rust-lld 链接 ARM64 musl 功能测试，交由 QEMU 执行。托管主机记录 GCC 14 补丁版本。严格交叉门禁仍核对 GCC 与 G++ 14.2.0。本轮 ARM64 验收以 QEMU 的功能结果为限。
+首次准备依赖运行 `cargo fetch --locked`。正式检查使用锁文件及本地缓存。交叉构建另需 Rust 的 `aarch64-unknown-linux-musl` 目标。GitHub 托管 CI 检查原生和交叉 GCC 与 G++ 14.2.0，使用 Ubuntu 的 AArch64 交叉驱动与 Rust 自带的 musl 启动文件、静态库，在 QEMU 上测试 ARM64。工作树交叉门禁使用专用 musl 工具链。本轮 ARM64 验收以 QEMU 的功能结果为限。
 
 | 命令 | 拒绝条件 |
 | --- | --- |
@@ -19,6 +19,7 @@
 | `scripts/check.sh feature F06` | 缺少 QEMU、执行器版本不符、严格交叉检查失败，或 ARM64 功能清单不完整 |
 | `scripts/check.sh feature F07` | 稳定性判定、单入口计数、投影失效、互递归传播、分区合并顺序或容量回退失败 |
 | `scripts/check.sh feature F08` | 最近行失效、多生产者差量、独立分支隔离、缓存计数、容量回退或同核预检失败 |
+| `scripts/check.sh feature F09` | [GitHub Release 演练](release-automation.md)的脚本测试、两种默认构建的归档、解释与 JIT 对照或摘要检查失败 |
 | `scripts/check.sh verified` | local 未通过，或默认发布构建、全功能 Release 测试、严格 Rust 文档构建失败 |
 | `scripts/check-arm64-cross.sh` | ARM64 musl 编译或 Clippy 失败。指定 `ASCENT_ARM64_RUNNER` 后还要求两个模式的集成测试全过 |
 | `scripts/check-asan.sh` | 诊断构建检测到越界、释放后访问、泄漏、进程异常退出或六套测试清单不符 |
@@ -43,6 +44,10 @@ F01 至 F03 的专项命令用于定位，不能替代全量清单。实际执�
 技术比较可用 `--reference-binary` 指向可信旧版的独立 Criterion 可执行文件，逐项先跑旧版再跑候选。每次测量在 `target/measurements` 的独立目录保存原始文件与逐项报告。对每个样本先用耗时除以迭代数，再计算中位绝对偏差与中位数的比值及最近秩 P95。P95 描述样本均值的分布，不能当作单请求尾延迟。调度数据包括每个子进程的墙钟、CPU 时间及非自愿上下文切换次数。严格比较拒绝旧版缺失分布或采样配置的报告。失败后只写带时间戳的失败报告，禁止自动重试选取最佳成绩。
 
 诊断版对 internal、jit、production、ascent_v081、runtime 和 optimization 六套测试核验实际执行清单，在独立目录保留带时间戳的日志。使用单独的 Rust nightly 和 target 目录，不交付其二进制。设置 `ASCENT_ASAN_LEAKS=0` 只供定位，production 强制启用泄漏检查。ASan 无法给动态生成的每条汇编指令插桩，须搭配原生差分测试和进程异常检查。
+
+## GitHub 版本交付
+
+推送匹配清单版本的标签前，先执行[发布演练](release-automation.md)并按版本用途复核风险。发布自动化依赖 CI、双架构实包检查、SHA-256 校验和远端标签核验。预发布可供评估。生产部署仍需单独取得以下批准。
 
 ## 生产审批
 

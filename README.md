@@ -8,6 +8,19 @@ Parse and evaluate [Ascent](https://github.com/s-arash/ascent) Datalog rules at 
 
 The [documentation overview](docs/index.md) links the [CLI guide](docs/guide/getting-started.md), [Rust embedding guide](docs/guide/embedding.md) and [execution architecture](docs/reference/architecture.md).
 
+## Linux release downloads
+
+Choose a version on [GitHub Releases](https://github.com/doiito/ascent-interpreter/releases). Download `SHA256SUMS` and the matching `.tar.gz` to an empty directory. Use `x86_64-unknown-linux-gnu` for x86-64 Linux with glibc or `aarch64-unknown-linux-musl` for ARM64 Linux. Each archive contains the CLI, its build record, README, changelog and a sample graph.
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS &&
+  tar -xzf ascent-interpreter-*.tar.gz &&
+  cd ascent-interpreter-*/ &&
+  ./ascent-interpreter --jit-stats --profile examples/paths.dl
+```
+
+Expect six reachable pairs and two compiled strata with zero fallbacks. The checksum covers the compressed file. Compare the commit in `BUILD.json` with the release tag.
+
 ## Quick start
 
 Use Rust 1.98.1. The default build includes the native compiler. Evaluation starts in interpreter mode unless the caller enables the JIT.
@@ -148,6 +161,16 @@ Enter statements ending in `;`. Run `:help` to list all commands.
 | `:undo`, `:retract edge(1, 2);` | Undo a statement or remove a fact |
 | `:jit`, `:source` | Inspect the latest execution or accumulated rules |
 | `:clear`, `:quit` | Reset the session or exit |
+
+## Publishing a version
+
+Run [Release](https://github.com/doiito/ascent-interpreter/actions/workflows/release.yml) manually on the intended branch to test CI and download the `release-assets` artifact without publishing. For a local rehearsal with the cross compiler and QEMU configured, run `scripts/check.sh feature F09`.
+
+1. Update the package version in `Cargo.toml`, refresh `Cargo.lock`, finalize the changelog and commit the reviewed changes.
+2. After the rehearsal passes, push an annotated tag named `v` followed by the exact package version. The workflow runs CI again and creates a GitHub Release with both archives and `SHA256SUMS`. A version such as `v1.2.3-rc.1` is marked as a prerelease.
+3. If you publish a mutable release through GitHub first, the workflow can add missing files. It never replaces existing assets. Prefer the tag path for immutable releases.
+
+See the [release runbook](docs/requirements/release-automation.md) for commands and recovery. This workflow distributes CLI binaries on GitHub. It does not publish a crate or approve a production deployment.
 
 ## Build and verify
 

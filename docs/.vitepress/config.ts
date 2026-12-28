@@ -31,6 +31,7 @@ export default withMermaid(
             { text: "Optimization design", link: "/requirements/optimization" },
             { text: "Incremental evaluation", link: "/requirements/incremental-optimization" },
             { text: "Validation history", link: "/requirements/history" },
+            { text: "GitHub Releases", link: "/requirements/release-automation" },
             { text: "Release checks", link: "/requirements/release" },
           ],
         },

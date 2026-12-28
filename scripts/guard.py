@@ -33,6 +33,7 @@ def check_reference_versions(cargo, lock):
 
 
 def matrix_evidence(targets, matrix=None):
+    scripts = {"gates": "test_gates.py", "release": "test_release.py"}
     if matrix is None:
         matrix = Path("docs/requirements/ascent-compatibility.md").read_text()
     require("Ascent 0.8.1" in matrix, "missing compatibility version")
@@ -41,13 +42,14 @@ def matrix_evidence(targets, matrix=None):
         if line.startswith("| F"):
             key, positive, negative, suite = [s.strip() for s in line.strip("|").split("|")]
             require(key not in requirements and re.fullmatch(r"F\d+-\d+", key)
-                    and positive and negative and (suite in targets or suite == "gates"), f"invalid requirement {key}")
+                    and positive and negative and (suite in targets or suite in scripts), f"invalid requirement {key}")
             requirements[key] = suite
     expected = {f"F{feature:02}-{n:02}" for feature, count in enumerate((5, 3, 3, 12), 1)
                 for n in range(1, count + 1)}
     expected.update({"F05-01", "F05-02", "F05-06", "F05-07", "F06-01", "F06-02", "F06-03"})
     expected.update({"F05-03", "F05-04", "F07-01", "F07-02", "F07-03", "F07-04"})
     expected.update({"F08-01", "F08-02", "F08-03", "F08-04", "F08-05", "F08-06"})
+    expected.update({"F09-01", "F09-02", "F09-03", "F09-04"})
     backlog = {"F05-05"}
     require(requirements.keys() == expected, "incomplete requirements coverage")
     covered, planned, evidence = set(), set(), set()
@@ -61,16 +63,16 @@ def matrix_evidence(targets, matrix=None):
             require(key not in planned and capability in {"P1", "P2"}, f"invalid backlog row: {key}")
             planned.add(key)
             continue
-        require(key.startswith(("F04-", "F05-", "F06-", "F07-", "F08-")) and key in requirements and key not in covered
+        require(key.startswith(("F04-", "F05-", "F06-", "F07-", "F08-", "F09-")) and key in requirements and key not in covered
                 and status in {"已验证", "部分"}, f"invalid compatibility row: {key}")
         suite = requirements[key]
-        source = Path("scripts/tests/test_gates.py") if suite == "gates" else Path(f"tests/{suite}.rs")
-        prefix = "    def" if suite == "gates" else "fn"
+        source = Path("scripts/tests", scripts[suite]) if suite in scripts else Path(f"tests/{suite}.rs")
+        prefix = "    def" if suite in scripts else "fn"
         require(re.fullmatch(r"\w+", test) and re.search(rf"(?m)^{prefix} {test}\(", source.read_text())
                 and (suite, test) not in evidence, f"invalid test evidence: {key} {suite}/{test}")
         covered.add(key)
         evidence.add((suite, test))
-    require(covered == {key for key in expected if key.startswith(("F04-", "F05-", "F06-", "F07-", "F08-"))}
+    require(covered == {key for key in expected if key.startswith(("F04-", "F05-", "F06-", "F07-", "F08-", "F09-"))}
             and planned == backlog, "missing compatibility or roadmap row")
     require(("internal", "native_iteration_timeout_stops_even_initial_advance") in evidence,
             "missing native timeout coverage")

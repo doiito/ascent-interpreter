@@ -4,6 +4,9 @@
 
 ### Added
 
+- GitHub Release builds for Linux x86-64 (GNU) and ARM64 (musl), with a manual rehearsal, per-archive JIT checks and SHA-256 verification.
+- Tag and lockfile validation, automatic prerelease detection and safe retries for existing releases.
+
 - A lazy incremental dependency index and counters for recursive join reuse and fallback.
 - A standalone physical core load check with archived samples for each hardware thread.
 

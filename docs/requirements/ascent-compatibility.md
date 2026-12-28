@@ -29,7 +29,7 @@
 
 百分位采用上游的零起始下标 `floor(n * p / 100)`。输入限制为 `0 <= p < 100`，主动拒绝可能越界的上端点。通过选择算法取秩，每组额外保存线性数量的引用。整数平均数能整除时保留 I64，否则输出 F64。Ascent 的 mean 统一输出 f64。解释器 count 的中间值为 I64，Ascent 返回 usize。解释器空集 sum 不生成结果，Ascent 数值求和返回零。这些差异适用于默认 Legacy 模式。可选模式见 F05-01。
 
-## F05 至 F08 执行证据
+## F05 至 F09 执行证据
 
 详见[第二轮优化决策](runtime-design.md)。F05 专项执行 runtime、optimization、cli 三套测试。F07 对照[第三轮设计](optimization.md)核对新行为和性能门禁。F08 复核增量依赖、递归连接和测量环境。F06-02 需额外核验 QEMU 执行器及两份 ARM64 日志，主机 CLI 测试无法单独证明交叉运行成功。
 
@@ -54,6 +54,10 @@
 | F08-04 | 物理核预检 | 已验证 | test_physical_cores_include_busy_siblings | 仅报告当前窗口可用性，不能替代发布复核 |
 | F08-05 | 多写入者增量 | 已验证 | additions_from_sibling_writers_reach_all_consumers | 同批追加、重复输出、两个下游逐项比较 |
 | F08-06 | 独立更新分支 | 已验证 | rebuilding_one_branch_preserves_unreported_input_in_another | 重算与延迟追加分两次执行，核对实际 JIT 命中 |
+| F09-01 | 版本身份 | 已验证 | test_tag_and_lock_must_match | 合法版本、预发布与错误引用 |
+| F09-02 | 双架构交付 | 已验证 | test_complete_archives_and_checksums | 另需 F09 实包运行及 SHA256SUMS 校验 |
+| F09-03 | 创建版本 | 部分 | test_tag_creates_verified_prerelease | 模拟 GitHub CLI，正式写入只在实际发版时验收 |
+| F09-04 | 重入及补传 | 部分 | test_existing_release_only_fills_missing_assets | 模拟重复事件、部分上传、冲突及不可修改的版本 |
 
 ## F05 候选需求与升级条件
 

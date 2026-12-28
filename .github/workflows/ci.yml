@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      build_packages:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,22 +26,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: 1.98.1
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Select GCC 14 and prefetch locked dependencies
-        run: |
-          if ! command -v gcc-14 || ! command -v g++-14; then
-            sudo apt-get update
-            sudo apt-get install -y gcc-14 g++-14
-          fi
-          gcc-14 -dumpfullversion
-          g++-14 -dumpfullversion
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc-14" >> "$GITHUB_ENV"
-          cargo fetch --locked
+          persist-credentials: false
+      - name: Prepare locked dependencies and toolchains
+        run: bash scripts/prepare-ci.sh native
       - name: Source policy and gate tests
         run: |
           python3 -B scripts/guard.py
@@ -68,7 +62,20 @@ jobs:
           cargo test --locked --offline --features method-registry
       - name: Measure native performance
         run: python3 -B scripts/performance.py
-      - uses: actions/upload-artifact@v4
+      - name: Package and smoke test the default release binary
+        if: inputs.build_packages
+        run: |
+          cargo build --release --locked --offline --target x86_64-unknown-linux-gnu --bin ascent-interpreter
+          python3 -B scripts/release.py package x86_64-unknown-linux-gnu
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.build_packages
+        with:
+          name: package-x86_64-unknown-linux-gnu
+          path: target/dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: checks-x86_64
@@ -81,26 +88,33 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc-14
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C link-self-contained=yes
       QEMU_RESERVED_VA: 16G
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: 1.98.1
-          targets: aarch64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: arm64-musl
-      - name: Prepare user-mode emulation and locked dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user-static gcc-14 g++-14
-          echo "ASCENT_ARM64_RUNNER=$(command -v qemu-aarch64-static)" >> "$GITHUB_ENV"
-          cargo fetch --locked
+          persist-credentials: false
+      - name: Prepare locked dependencies and toolchains
+        run: bash scripts/prepare-ci.sh arm64
       - name: Check ARM64 functionality under QEMU
-        run: scripts/test-arm64-qemu.sh
-      - uses: actions/upload-artifact@v4
+        run: |
+          cargo clippy --locked --offline --workspace --all-targets --all-features --target aarch64-unknown-linux-musl -- -D warnings
+          scripts/test-arm64-qemu.sh
+      - name: Package and smoke test the default release binary
+        if: inputs.build_packages
+        run: |
+          cargo build --release --locked --offline --target aarch64-unknown-linux-musl --bin ascent-interpreter
+          python3 -B scripts/release.py package aarch64-unknown-linux-musl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.build_packages
+        with:
+          name: package-aarch64-unknown-linux-musl
+          path: target/dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: checks-arm64-qemu
@@ -110,22 +124,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare locked dependencies and toolchains
+        run: bash scripts/prepare-ci.sh asan
       - name: Check host memory access and leaks
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           RUSTFLAGS: -Zsanitizer=address
-          CC: gcc
-          CXX: g++
         run: |
           set -euo pipefail
           mkdir -p target
-          cargo +nightly fetch --locked
           cargo +nightly test --no-fail-fast --locked --offline --target x86_64-unknown-linux-gnu --all-features \
             --test internal --test jit --test production --test ascent_v081 --test optimization --test runtime -- --test-threads=1 2>&1 | tee target/check-asan.log
           python3 -B scripts/guard.py asan target/check-asan.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: checks-asan

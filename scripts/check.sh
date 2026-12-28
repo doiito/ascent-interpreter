@@ -64,7 +64,19 @@ case ${1:-local} in
                 test_matrix F08-minimal --no-default-features "${suite[@]}"
                 exit 0
                 ;;
-            *) echo "expected F01 through F08" >&2; exit 2 ;;
+            F09)
+                python3 -B scripts/guard.py
+                python3 -B -m unittest discover -s scripts/tests
+                : "${ASCENT_ARM64_RUNNER:?F09 requires an ARM64 QEMU runner}"
+                export QEMU_RESERVED_VA="${QEMU_RESERVED_VA:-16G}"
+                source scripts/arm64-env.sh
+                for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-musl; do
+                    cargo build --release --locked --offline --target "$target" --bin ascent-interpreter
+                done
+                python3 -B scripts/release.py rehearse
+                exit 0
+                ;;
+            *) echo "expected F01 through F09" >&2; exit 2 ;;
         esac
         cargo test --locked --offline --all-features "${suite[@]}"
         ;;

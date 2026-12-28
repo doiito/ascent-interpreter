@@ -27,7 +27,7 @@ features:
     details: Inspect JIT cache hits, compilation and setup times, worker counts and fallback reasons.
 ---
 
-This independent fork is a development candidate. Native x86-64 and ARM64 under QEMU passed the functional checks. The latest comparison passed the median budget. The previous build exceeded the variability limit on a shared host. Read the [validation history](./requirements/history.md) and [release checks](./requirements/release.md) before deploying.
+This independent fork is a development candidate. Native x86-64 and ARM64 under QEMU passed the functional checks. The latest comparison passed the median budget. The previous build exceeded the variability limit on a shared host. Use the [release guide](./requirements/release-automation.md) to rehearse a build or verify a download. Read the [validation history](./requirements/history.md) and [release checks](./requirements/release.md) before deploying.
 
 See the [Ascent compatibility matrix](./requirements/ascent-compatibility.md) for tested language features and the [optimization design](./requirements/optimization.md) for resource limits. The [incremental design](./requirements/incremental-optimization.md) covers shared outputs and independent updates.
 
