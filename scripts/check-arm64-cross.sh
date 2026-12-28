@@ -17,14 +17,7 @@ target=aarch64-unknown-linux-musl
 cargo check --locked --offline --workspace --all-targets --all-features --target "$target"
 cargo clippy --locked --offline --workspace --all-targets --all-features --target "$target" -- -D warnings
 if [[ -n ${ASCENT_ARM64_RUNNER:-} ]]; then
-    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER="$ASCENT_ARM64_RUNNER"
-    for mode in full minimal; do
-        flag=--all-features
-        if [[ $mode == minimal ]]; then flag=--no-default-features; fi
-        log="$CARGO_TARGET_DIR/check-arm64-$mode.log"
-        cargo test --color never --locked --offline --workspace "$flag" --tests --target "$target" 2>&1 | tee "$log"
-        python3 -B scripts/guard.py "$mode" "$log"
-    done
+    scripts/test-arm64-qemu.sh
 else
     echo "Cross compilation only. Set ASCENT_ARM64_RUNNER to run target tests."
 fi

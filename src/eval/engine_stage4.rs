@@ -56,23 +56,10 @@ impl Engine {
                 let strat = self
                     .stratification
                     .as_ref()
-                    .expect("stratification must be set by ensure_stratification");
-                let program_body_rels: rustc_hash::FxHashSet<&str> = strat
-                    .compiled
-                    .iter()
-                    .flat_map(|r| {
-                        r.body.iter().filter_map(|item| {
-                            if let CBodyItem::Clause(c) = item {
-                                Some(c.relation.as_str())
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                    .collect();
+                    .expect("execution plan must be initialized");
                 for rel_name in &head_rels {
                     if let Some(Relation::Packed(ps)) = self.relations.get_mut(*rel_name) {
-                        ps.jit_is_sink = !program_body_rels.contains(rel_name);
+                        ps.jit_is_sink = !strat.program_reads.contains(*rel_name);
                     }
                 }
             }

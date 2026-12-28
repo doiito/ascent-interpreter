@@ -267,6 +267,8 @@ On AArch64, x19 holds the invocation, x20 addresses the bindings, x21 through x2
 
 Monotone additions use delta propagation. Retractions, negation and aggregates can invalidate prior outputs. The engine finds all writers of the affected relations, clears stale outputs, invalidates packed indices and rescans affected strata. Separate external input relations from derived relations so that rebuilding a derived relation never discards external facts.
 
+The engine retains one immutable plan of compiled rules, read/write sets and dependencies. A program update or new aggregate registration invalidates the plan. Rule bindings, timers and relation data remain local to the current execution or engine. Enable `Engine::set_profiling(true)` to inspect the most recent run with `execution_profile()`. Fused JIT loops report one elapsed time per stratum.
+
 ### Performance
 
-Run `scripts/check.sh perf` for transitive closure and triangle detection. The report compares pre-parsed interpretation, cold JIT, shared JIT and the Ascent macro on the same host. Use [release checks](../requirements/release.md) for baseline comparison and acceptance criteria.
+Run `scripts/check.sh perf` for transitive closure and triangle detection. The report compares pre-parsed interpretation, cold JIT, shared JIT and the Ascent macro on the same host. Two additional tests measure full and incremental reruns of a 64-rule program on an existing engine. Use [release checks](../requirements/release.md) for baseline comparison and acceptance criteria.

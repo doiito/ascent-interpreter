@@ -1,5 +1,6 @@
 import copy
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,9 +12,10 @@ import performance
 
 class GateTests(unittest.TestCase):
     def setUp(self):
-        self.base = {"arch": "x86_64", "cpu": ["test"], "schema": 1, "median_ns": {
+        self.base = {"arch": "x86_64", "cpu": ["test"], "schema": 2, "median_ns": {
             f"{case}/{size}": dict(interp_run_only=100, jit_hot=30, jit_run_only=60, ascent_macro=20)
             for case, size in performance.CASES.items()}}
+        self.base["median_ns"]["plan_reuse/64"] = dict(full=20, incremental=10)
         self.now = copy.deepcopy(self.base)
         self.samples = next(iter(self.now["median_ns"].values()))
 
@@ -24,6 +26,17 @@ class GateTests(unittest.TestCase):
         self.samples["jit_hot"] = 35
         with self.assertRaises(ValueError):
             performance.check(self.now, self.base)
+
+    def test_plan_regression(self):
+        self.now["median_ns"]["plan_reuse/64"]["incremental"] = 12
+        with self.assertRaises(ValueError):
+            performance.check(self.now, self.base)
+
+    def test_missing_emulator(self):
+        for runner in ("", "/nonexistent/qemu-aarch64", "/bin/true"):
+            result = subprocess.run(["bash", "scripts/test-arm64-qemu.sh"],
+                                    env={"ASCENT_ARM64_RUNNER": runner}, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
 
     def test_invalid_or_slow(self):
         for value in (float("nan"), float("inf"), 0, 100):

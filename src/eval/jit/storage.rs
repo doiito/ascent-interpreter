@@ -338,8 +338,9 @@ impl JitTupleSet {
         }
     }
 
-    /// Build a `JitTupleSet` from a flat row-major tuple slice.
-    pub fn build(data: &[u32], arity: usize) -> Box<Self> {
+    /// Build the inline descriptor for a JitRelData owner. The owner knows
+    /// the row stride and frees the slots when the relation is dropped.
+    fn build(data: &[u32], arity: usize) -> Self {
         let n_tuples = data.len().checked_div(arity).unwrap_or(0);
         let stride = arity + 1;
 
@@ -385,11 +386,11 @@ impl JitTupleSet {
             }
         }
 
-        Box::new(JitTupleSet {
+        JitTupleSet {
             slots: slots_ptr,
             mask,
             len: occupied,
-        })
+        }
     }
 
     /// Probe the set (Rust-side correctness checks).
@@ -462,18 +463,6 @@ unsafe fn jit_tuple_set_insert_unchecked(slots: *mut u32, mask: u64, tuple: &[u3
             return;
         }
         slot = ((slot as u64 + 1) & mask) as usize;
-    }
-}
-
-// JitTupleSet does NOT implement Drop for freeing slots — the owner
-// (JitRelData) holds the arity and is responsible for freeing slots.
-// Dropping a standalone JitTupleSet built via `build` will leak.
-// This is intentional: JitTupleSet is always embedded in JitRelData.
-impl Drop for JitTupleSet {
-    fn drop(&mut self) {
-        // Intentional no-op: JitRelData::drop handles freeing slots.
-        // Direct use of JitTupleSet::build (outside JitRelData) leaks the
-        // slots allocation; that is acceptable for the current use case.
     }
 }
 
@@ -578,21 +567,14 @@ impl JitRelData {
         }
 
         // ── tuple set ────────────────────────────────────────────────────
-        // Build, then manually decompose so we can store the slots_words for Drop.
-        // Skipped for `recent` buffers that are only iterated, never probed.
-        let (ts_slots, ts_mask, ts_len, ts_slots_words) = if build_tuple_set {
-            let ts = JitTupleSet::build(data, arity);
-            let stride = arity + 1;
-            let ts_cap = ts.cap_in_slots();
-            let ts_slots_words = ts_cap * stride;
-            let ts_slots = ts.slots;
-            let ts_mask = ts.mask;
-            let ts_len = ts.len;
-            // Suppress the (no-op) drop — we own the memory.
-            std::mem::forget(ts);
-            (ts_slots, ts_mask, ts_len, ts_slots_words)
+        // Move the descriptor into the relation. The slot allocation stays
+        // at its original address and is released by JitRelData::drop.
+        let (tuple_set, ts_slots_words) = if build_tuple_set {
+            let set = JitTupleSet::build(data, arity);
+            let words = set.cap_in_slots() * (arity + 1);
+            (set, words)
         } else {
-            (ptr::null_mut(), 0u64, 0u64, 0usize)
+            (JitTupleSet::new_empty(), 0)
         };
 
         // ── column index pointer array ────────────────────────────────────
@@ -622,11 +604,7 @@ impl JitRelData {
             len: n_tuples as u64,
             cap: data_cap as u64,
             col_indices: col_indices_ptr,
-            tuple_set: JitTupleSet {
-                slots: ts_slots,
-                mask: ts_mask,
-                len: ts_len,
-            },
+            tuple_set,
             arity: arity as u32,
             _pad: 0,
             _ts_slots_words: ts_slots_words,

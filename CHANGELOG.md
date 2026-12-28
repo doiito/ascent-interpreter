@@ -4,6 +4,10 @@
 
 ### Added
 
+- Opt-in Ascent numeric aggregates and per-engine scalar aggregate callbacks.
+- Per-run execution profiles in Rust and via `--profile`, including plan reuse and actual JIT paths.
+- Full and incremental plan reuse benchmarks and an ARM64 QEMU functional gate.
+
 - Linux AArch64 stratum JIT with indexed scans, sorted intersections and batched output.
 - Per-run JIT statistics, a shared compiler entry limit, CLI and REPL diagnostics, cooperative timeouts and iteration controls.
 - Registered in-memory source fragments and grouped percentile aggregation with tests against Ascent 0.8.1.
@@ -11,10 +15,16 @@
 
 ### Changed
 
+- Reuse immutable execution plans, precompute x86-64 sink dependencies and stream typed sum and mean over indexed groups.
+
 - Independent development in doiito/ascent-interpreter. Pinned Rust 1.98.1 and dynasmrt 5.1.0.
-- Unknown aggregators and malformed percentile parameters now fail during engine compilation.
+- Unknown aggregators, unbound aggregate inputs and malformed percentile parameters now fail during engine compilation.
 
 ### Fixed
+
+- Removed a leaking 24-byte allocation per x86-64 JIT tuple set. Added repeated engine teardown coverage to the leak gate.
+
+- Propagated aggregate filter errors and preserved wildcard, repeated-variable and empty-group semantics.
 
 - Corrected cache identity, wide anti-joins, checked x86-64 arithmetic, unsigned merge ordering, short-circuit evaluation and aggregate binding.
 - Preserved deduplication state during growth and copying. Rebuild affected results and indices after retraction.

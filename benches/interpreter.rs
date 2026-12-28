@@ -810,8 +810,57 @@ fn bench_string_triangle(c: &mut Criterion) {
     group.finish();
 }
 
+// Isolate repeated planning overhead from parsing and engine construction.
+fn bench_plan_reuse(c: &mut Criterion) {
+    let mut source = String::from("relation changing(i32); relation fixed(i32);");
+    for i in 0..64 {
+        let input = if i == 0 { "changing" } else { "fixed" };
+        source.push_str(&format!(
+            "relation out{i}(i32); out{i}(x + {i}) <-- {input}(x), if x > 0;"
+        ));
+    }
+    let program = prepare_program(&source);
+    let mut group = c.benchmark_group("plan_reuse");
+    for mode in ["full", "incremental"] {
+        group.bench_function(BenchmarkId::new(mode, 64), |b| {
+            let mut engine = Engine::new(program.clone());
+            let tag = engine.intern_source("batch");
+            engine.insert("fixed", vec![Value::I32(1)]).unwrap();
+            engine
+                .insert_with_source("changing", vec![Value::I32(1)], tag)
+                .unwrap();
+            engine.run().unwrap();
+            let mut value = 1;
+            b.iter(|| {
+                if mode == "full" {
+                    engine.run().unwrap();
+                } else {
+                    assert_eq!(engine.retract_source(tag), 1);
+                    value = 3 - value;
+                    engine
+                        .insert_with_source("changing", vec![Value::I32(value)], tag)
+                        .unwrap();
+                    engine.run_incremental(&[], &["changing"]).unwrap();
+                }
+            });
+            engine.materialize();
+            let changed = engine.relation("out0").unwrap();
+            assert_eq!(changed.len(), 1);
+            assert!(changed.contains(&[Value::I32(value)]));
+            assert!(
+                engine
+                    .relation("out63")
+                    .unwrap()
+                    .contains(&[Value::I32(64)])
+            );
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_plan_reuse,
     bench_transitive_closure,
     bench_triangle,
     bench_triangle_large,

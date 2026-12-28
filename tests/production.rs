@@ -192,3 +192,28 @@ fn mixed_signedness_and_bitwise_not_use_value_semantics() {
     assert!(e.relation("b").unwrap().contains(&[Value::I32(!1)]));
     assert!(e.relation("c").unwrap().is_empty());
 }
+
+#[test]
+fn repeated_mixed_aggregate_lifetimes() {
+    // Drop a fresh set of relation buffers and reuse only compiled code.
+    // The sanitizer gate also checks the descriptor and slot lifetimes.
+    let shared = SharedJitCompiler::with_cache_limit(4);
+    let source = "relation data(i32); relation median(i32); relation out(i32);
+        median(m) <-- agg m = (percentile(50.0))(x) in data(x);
+        out(x + 1) <-- median(x);";
+    for batch in 0..64 {
+        let mut engine = engine(source, &shared);
+        for value in batch..batch + 33 {
+            engine.insert("data", vec![Value::I32(value)]).unwrap();
+        }
+        engine.run().unwrap();
+        engine.materialize();
+        let stats = engine.jit_stats();
+        assert_eq!(stats.compiled_strata, 1);
+        assert_eq!(stats.cache_hits, usize::from(batch != 0));
+        assert!(!stats.fallback_strata.is_empty());
+        let result = engine.relation("out").unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(result.contains(&[Value::I32(batch + 17)]));
+    }
+}

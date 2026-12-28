@@ -2,7 +2,7 @@
 
 ## Running Programs
 
-Default builds include the JIT. Pass `--jit` to run eligible strata as native code. Use `--jit-stats` to enable it and print diagnostics to stderr.
+Default builds include the JIT. Pass `--jit` to run eligible strata as native code. Use `--jit-stats` to enable it and print diagnostics to stderr. Add `--profile` to report plan reuse, execution paths and per-stratum timings. It also works in interpreter-only builds.
 
 **REPL mode** — start an interactive session:
 

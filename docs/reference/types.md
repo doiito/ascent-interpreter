@@ -156,6 +156,10 @@ x_coords(x) <-- points(?Point(x, _));
 | `percentile` | `agg m = (percentile(50.0))(x) in rel(x)` | Select rank `floor(n * p / 100)` with a constant `0 <= p < 100`. Empty groups return no row. |
 | `not` | `!rel(x)` | Succeeds when no tuples match. Used via negation syntax. |
 
+The table describes the default `AggregateMode::Legacy` behavior. In the Rust API, choose `Engine::with_aggregate_mode(program, AggregateMode::Ascent)` for `usize` counts, `f64` means and checked integer sums. Empty integer sums then produce a typed zero. Supported means accept signed and unsigned 8-, 16- and 32-bit integers and both floating-point widths.
+
+Use `engine.register_aggregator(name, input_type, output_type, callback)` to add a scalar aggregate to one engine. A trusted callback accepts `&[Value]` and returns `Result<Option<Value>, EvalError>`. The input buffer grows with group size. The engine rejects unknown names and incompatible input declarations before executing rules. Unsupported native strata fall back to the interpreter.
+
 ### Aggregation Examples
 
 **Count tuples:**

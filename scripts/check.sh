@@ -38,7 +38,17 @@ case ${1:-local} in
                 test_matrix F04-minimal --no-default-features "${suite[@]}"
                 exit 0
                 ;;
-            *) echo "expected F01, F02, F03 or F04" >&2; exit 2 ;;
+            F05)
+                python3 -B scripts/guard.py
+                test_matrix F05-full --all-features --test runtime --test cli
+                test_matrix F05-minimal --no-default-features --test runtime --test cli
+                exit 0
+                ;;
+            F06)
+                : "${ASCENT_ARM64_RUNNER:?F06 requires an ARM64 QEMU runner}"
+                exec scripts/check-arm64-cross.sh
+                ;;
+            *) echo "expected F01 through F06" >&2; exit 2 ;;
         esac
         cargo test --locked --offline --all-features "${suite[@]}"
         ;;
@@ -58,5 +68,5 @@ case ${1:-local} in
         ASCENT_ASAN_LEAKS=1 scripts/check-asan.sh
         "$0" perf --baseline "$ASCENT_PERF_BASELINE"
         ;;
-    *) echo "usage: $0 local | feature F01..F04 | verified | perf [--baseline FILE] | production" >&2; exit 2 ;;
+    *) echo "usage: $0 local | feature F01..F06 | verified | perf [--baseline FILE] | production" >&2; exit 2 ;;
 esac

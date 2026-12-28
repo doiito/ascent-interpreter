@@ -101,3 +101,16 @@ fn cooperative_timeout_controls_exit_status() {
             .success()
     );
 }
+
+#[test]
+fn profile_is_opt_in_and_preserves_stdout() {
+    let reference = cli(&["examples/paths.dl"], "");
+    let output = cli(&["--profile", "examples/paths.dl"], "");
+    assert!(output.status.success());
+    assert_eq!(reference.stdout, output.stdout);
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostics.contains("profile strata="));
+    assert!(diagnostics.contains("path=Interpreter"));
+    assert!(diagnostics.contains("attempts="));
+    assert!(diagnostics.contains("elapsed_ns="));
+}

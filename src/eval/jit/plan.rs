@@ -43,6 +43,9 @@ fn eligible(rule: &CRule) -> Result<(), &'static str> {
                 }
             }
             CBodyItem::Aggregation(a) => {
+                if a.typed {
+                    return Err("typed aggregation requires interpreter");
+                }
                 if clauses != 0
                     || a.result_vars.len() != 1
                     || !matches!(a.aggregator_name.as_str(), "count" | "sum" | "min" | "max")

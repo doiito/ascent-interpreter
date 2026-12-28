@@ -59,6 +59,10 @@ pub mod value;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use engine::SharedJitCompiler;
+pub use engine::aggregate::AggregateMode;
+pub use engine::profile::{
+    ExecutionPath, ExecutionProfile, RuleProfile, RuleTiming, StratumProfile,
+};
 pub use engine::{Engine, TypeRegistry, ValueDestructor};
 #[cfg(feature = "method-registry")]
 pub use engine::{MethodImpl, MethodReceiverKind, MethodRegistry};

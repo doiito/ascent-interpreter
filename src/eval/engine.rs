@@ -1,11 +1,15 @@
 //! Semi-naive evaluation engine.
 
+#[path = "profile.rs"]
+pub(super) mod profile;
 #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
 #[path = "engine_stage4.rs"]
 mod stage4;
+use profile::ExecutionProfile;
 
 use std::cell::RefCell;
 use std::fmt;
+use std::rc::Rc;
 #[cfg(all(
     feature = "jit-asm",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -17,7 +21,8 @@ use petgraph::algo::{condensation, toposort};
 use petgraph::graph::DiGraph;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::eval::aggregators::apply_compiled;
+#[path = "engine_aggregate.rs"]
+pub(super) mod aggregate;
 use crate::eval::compiled::{
     CAggArg, CAggregation, CBodyItem, CClause, CClauseArg, CCondition, CHeadClause, CRule,
     compile_rule, eval_cexpr,
@@ -321,6 +326,9 @@ struct Stratification {
     scc_writes: Vec<FxHashSet<String>>,
     /// Compiled rules (indexed by original rule index in the program).
     compiled: Vec<CRule>,
+    // Includes negated and aggregated inputs, not only positive scans.
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+    program_reads: FxHashSet<String>,
     /// Whether each SCC is monotone (no negation or aggregation).
     /// Monotone SCCs can use delta-only incremental evaluation on pure additions.
     scc_is_monotone: Vec<bool>,
@@ -370,6 +378,8 @@ impl Stratification {
         }
 
         Ok(Stratification {
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+            program_reads: scc_reads.iter().flatten().cloned().collect(),
             sccs,
             scc_reads,
             scc_writes,
@@ -474,7 +484,9 @@ pub struct Engine {
     /// Active source context — facts from empty-body rules get this tag during `run`.
     current_source: SourceId,
     /// Cached stratification for incremental re-runs.
-    stratification: Option<Stratification>,
+    stratification: Option<Rc<Stratification>>,
+    profile: Option<ExecutionProfile>,
+    aggregates: aggregate::Registry,
     /// JIT compiler for rule bodies (optional, feature-gated).
     /// `Arc<Mutex<_>>` allows sharing a pre-compiled JIT across Engine instances.
     #[cfg(all(
@@ -569,6 +581,8 @@ impl Engine {
             next_source_id: 1,
             current_source: SourceId::ANONYMOUS,
             stratification: None,
+            profile: None,
+            aggregates: aggregate::Registry::default(),
             #[cfg(all(
                 feature = "jit-asm",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -951,6 +965,10 @@ impl Engine {
 
     fn begin_run(&mut self) {
         self.timer = RunTimer::start(self.timeout);
+        if let Some(profile) = &mut self.profile {
+            profile.strata.clear();
+            profile.reused_plan = false;
+        }
         self.materialized = false;
         #[cfg(all(
             feature = "jit-asm",
@@ -970,22 +988,13 @@ impl Engine {
     pub fn run(&mut self) -> Result<(), crate::eval::error::EvalError> {
         self.begin_run();
         self.timer.check()?;
-        self.ensure_stratification()?;
+        let strat = self.execution_plan()?;
         self.timer.check()?;
-        let strat = self
-            .stratification
-            .as_ref()
-            .expect("stratification must be set by ensure_stratification");
-
-        // Clone the SCC indices to avoid borrow conflict with self.
-        let sccs: Vec<Vec<usize>> = strat.sccs.clone();
-        let compiled: Vec<CRule> = strat.compiled.clone();
 
         self.var_count = self.var_interner.len();
 
-        for (scc_idx, scc_indices) in sccs.iter().enumerate() {
-            let rules: Vec<&CRule> = scc_indices.iter().map(|&i| &compiled[i]).collect();
-            self.run_stratum(&rules, scc_idx, scc_indices)?;
+        for (scc_idx, indices) in strat.sccs.iter().enumerate() {
+            self.execute_layer(&strat.compiled, scc_idx, indices, None)?;
         }
 
         self.timer.check()?;
@@ -1023,18 +1032,16 @@ impl Engine {
         let dirty: FxHashSet<String> = dirty.iter().map(|s| s.to_string()).collect();
         let retracted: FxHashSet<String> = retracted.iter().map(|s| s.to_string()).collect();
 
-        self.ensure_stratification()?;
+        let strat = self.execution_plan()?;
         self.timer.check()?;
-        let strat = self
-            .stratification
-            .as_ref()
-            .expect("stratification must be set by ensure_stratification");
-
-        let sccs: Vec<Vec<usize>> = strat.sccs.clone();
-        let scc_reads: Vec<FxHashSet<String>> = strat.scc_reads.clone();
-        let scc_writes: Vec<FxHashSet<String>> = strat.scc_writes.clone();
-        let compiled: Vec<CRule> = strat.compiled.clone();
-        let scc_is_monotone: Vec<bool> = strat.scc_is_monotone.clone();
+        let Stratification {
+            sccs,
+            scc_reads,
+            scc_writes,
+            compiled,
+            scc_is_monotone,
+            ..
+        } = strat.as_ref();
 
         self.var_count = self.var_interner.len();
 
@@ -1084,10 +1091,9 @@ impl Engine {
             if !dirty_sccs[scc_idx] {
                 continue;
             }
-            let rules: Vec<&CRule> = scc_indices.iter().map(|&i| &compiled[i]).collect();
 
             if !rebuild.is_empty() {
-                self.run_stratum(&rules, scc_idx, scc_indices)?;
+                self.execute_layer(compiled, scc_idx, scc_indices, None)?;
             } else {
                 // Snapshot counts of owned relations before incremental eval
                 let pre_counts: Vec<(String, usize)> = scc_writes[scc_idx]
@@ -1095,7 +1101,7 @@ impl Engine {
                     .filter_map(|name| self.relations.get(name).map(|r| (name.clone(), r.len())))
                     .collect();
 
-                self.run_stratum_incremental(&rules, &scc_writes[scc_idx])?;
+                self.execute_layer(compiled, scc_idx, scc_indices, Some(&scc_writes[scc_idx]))?;
 
                 // Propagate newly-derived tuples as deltas for downstream SCCs
                 for (name, old_count) in pre_counts {
@@ -1121,12 +1127,50 @@ impl Engine {
         Ok(all_rederived)
     }
 
-    /// Ensure the stratification cache is populated.
-    fn ensure_stratification(&mut self) -> Result<(), EvalError> {
-        if self.stratification.is_none() {
-            self.stratification = Some(Stratification::build(&self.program, &self.var_interner)?);
+    // The engine owns the plan. A local handle keeps immutable rule data
+    // alive while the evaluation mutates relations and per-run statistics.
+    fn execution_plan(&mut self) -> Result<Rc<Stratification>, EvalError> {
+        if let Some(plan) = &self.stratification {
+            if let Some(profile) = &mut self.profile {
+                profile.reused_plan = true;
+            }
+            return Ok(Rc::clone(plan));
         }
-        Ok(())
+        let mut plan = Stratification::build(&self.program, &self.var_interner)?;
+        self.prepare_aggregates(&mut plan)?;
+        let plan = Rc::new(plan);
+        self.stratification = Some(Rc::clone(&plan));
+        Ok(plan)
+    }
+
+    fn execute_layer(
+        &mut self,
+        compiled: &[CRule],
+        key: usize,
+        indices: &[usize],
+        delta: Option<&FxHashSet<String>>,
+    ) -> Result<(), EvalError> {
+        let single;
+        let multi;
+        let rules: &[&CRule] = if let [index] = indices {
+            single = [&compiled[*index]];
+            &single
+        } else {
+            multi = indices
+                .iter()
+                .map(|&idx| &compiled[idx])
+                .collect::<Vec<_>>();
+            &multi
+        };
+        let measurement = self.start_measurement(key, indices, delta.is_some());
+        let result = match delta {
+            Some(owned) => self.run_stratum_incremental(rules, owned),
+            None => self.run_stratum(rules, key, indices),
+        };
+        if let Some(measurement) = measurement {
+            self.finish_measurement(measurement, result.is_err());
+        }
+        result
     }
 
     /// Replace the engine's program and sync the relation registry.
@@ -1213,10 +1257,7 @@ impl Engine {
         }
 
         // Initial iteration: evaluate all rules once
-        for rule in rules {
-            self.timer.check()?;
-            self.evaluate_rule(rule, false)?;
-        }
+        self.interpret_rules(rules, false)?;
 
         // Advance all relations
         let mut changed = false;
@@ -1237,10 +1278,7 @@ impl Engine {
             }
             changed = false;
 
-            for rule in rules {
-                self.timer.check()?;
-                self.evaluate_rule(rule, true)?;
-            }
+            self.interpret_rules(rules, true)?;
 
             for rel in self.relations.values_mut() {
                 if rel.advance() {
@@ -1303,10 +1341,7 @@ impl Engine {
                 });
             }
 
-            for rule in rules {
-                self.timer.check()?;
-                self.evaluate_rule(rule, true)?;
-            }
+            self.interpret_rules(rules, true)?;
 
             changed = false;
             for (name, rel) in &mut self.relations {
@@ -2003,80 +2038,13 @@ impl Engine {
         results: &mut Vec<(&'a str, Tuple)>,
         scratch: &mut Vec<Value>,
     ) {
-        let Some(rel) = self.relations.get(&agg.relation) else {
-            return;
-        };
-
-        if rel.arity() != agg.args.len() {
-            self.record_pending_error(EvalError::ArityMismatch {
-                relation: agg.relation.clone(),
-                expected: rel.arity(),
-                got: agg.args.len(),
-            });
-            return;
-        }
-        // Fast path: independent all-Var args — skip binding/undo machinery, avoid per-tuple Vec alloc.
-        let (agg_results, _flat_storage);
-        if let Some(flat) = self.collect_agg_flat_vars(agg, binding) {
-            let stride = agg.bound_vars.len().max(1);
-            _flat_storage = flat;
-            agg_results = apply_compiled(agg, _flat_storage.chunks(stride));
-        } else {
-            _flat_storage = Vec::new();
-            let mut collected: Vec<Vec<Value>> = Vec::new();
-            let bound_cols = self.find_bound_agg_columns(agg, binding);
-
-            if !bound_cols.is_empty() {
-                let (primary_pos, _) = bound_cols
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|&(_, (col, val))| rel.lookup(*col, val).len())
-                    .expect("bound_cols is non-empty");
-                let (primary_col, primary_val) = &bound_cols[primary_pos];
-                let indices = rel.lookup(*primary_col, primary_val);
-
-                for &idx in indices {
-                    let tuple = rel.get(idx);
-                    if bound_cols.len() > 1 {
-                        let pre_match = bound_cols
-                            .iter()
-                            .enumerate()
-                            .all(|(i, (col, val))| i == primary_pos || tuple[*col] == *val);
-                        if !pre_match {
-                            continue;
-                        }
-                    }
-                    let cp = undo.len();
-                    if self.match_agg_args(agg, tuple, binding, undo) {
-                        collected.push(
-                            agg.bound_vars
-                                .iter()
-                                .filter_map(|var_id| binding.get(var_id).cloned())
-                                .collect(),
-                        );
-                    }
-                    rollback(binding, undo, cp);
-                }
-            } else {
-                for tuple in rel.iter_full() {
-                    let cp = undo.len();
-                    if self.match_agg_args(agg, tuple, binding, undo) {
-                        collected.push(
-                            agg.bound_vars
-                                .iter()
-                                .filter_map(|var_id| binding.get(var_id).cloned())
-                                .collect(),
-                        );
-                    }
-                    rollback(binding, undo, cp);
-                }
+        let agg_results = match self.aggregate_group(agg, binding, undo) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.record_pending_error(error);
+                return;
             }
-
-            agg_results = apply_compiled(agg, collected.iter().map(|v| v.as_slice()));
-        }
-
-        // Apply aggregator and recurse for each result
-
+        };
         for result_tuple in agg_results {
             let cp = undo.len();
             for (&var_id, val) in agg.result_vars.iter().zip(result_tuple) {
@@ -2095,180 +2063,6 @@ impl Engine {
             );
             rollback(binding, undo, cp);
         }
-    }
-
-    /// Fast-path: collect aggregation values when all agg.args are plain Vars.
-    ///
-    /// Returns `Some(flat)` where `flat` is a flat buffer of values, stride = `agg.bound_vars.len()`,
-    /// each stride encoding one matching tuple's bound-var values — ready to pass to
-    /// `apply_compiled` via `.chunks(stride)`.  Returns `None` if any arg is an Expr.
-    ///
-    /// This avoids per-match binding mutations and inner `Vec<Value>` allocations.
-    fn collect_agg_flat_vars(&self, agg: &CAggregation, binding: &Bindings) -> Option<Vec<Value>> {
-        use crate::eval::compiled::CAggArg;
-
-        if !agg.independent_columns {
-            return None;
-        }
-
-        let rel = self.relations.get(&agg.relation)?;
-        let n_bv = agg.bound_vars.len();
-
-        // Per-column plan: either filter by a pre-bound value, or extract to a bound_var slot.
-        enum ColPlan {
-            Filter(Value),
-            Extract(usize), // index into bound_vars
-            Skip,           // free var not in bound_vars (wildcard-like, ignored)
-        }
-        let col_plans: Vec<ColPlan> = agg
-            .args
-            .iter()
-            .map(|arg| {
-                let CAggArg::Var(var_id) = arg else {
-                    unreachable!()
-                };
-                if let Some(val) = binding.get(var_id) {
-                    ColPlan::Filter(val.clone())
-                } else if let Some(pos) = agg.bound_vars.iter().position(|v| v == var_id) {
-                    ColPlan::Extract(pos)
-                } else {
-                    ColPlan::Skip
-                }
-            })
-            .collect();
-
-        // Primary filter column for index lookup (first Filter column).
-        let primary = col_plans.iter().enumerate().find_map(|(col, plan)| {
-            if let ColPlan::Filter(val) = plan {
-                Some((col, val))
-            } else {
-                None
-            }
-        });
-
-        let mut flat: Vec<Value> = Vec::new();
-
-        // Shared inline scan body: append one stride to flat if tuple passes all filters.
-        macro_rules! scan_tuple {
-            ($tuple:expr) => {{
-                let tuple = $tuple;
-                let start = flat.len();
-                flat.resize(start + n_bv.max(1), Value::Unit);
-                let mut ok = true;
-                for (col, plan) in col_plans.iter().enumerate() {
-                    match plan {
-                        ColPlan::Filter(expected) => {
-                            if tuple.get(col) != Some(expected) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        ColPlan::Extract(pos) => {
-                            if let Some(v) = tuple.get(col) {
-                                flat[start + pos] = v.clone();
-                            }
-                        }
-                        ColPlan::Skip => {}
-                    }
-                }
-                if !ok {
-                    flat.truncate(start);
-                }
-            }};
-        }
-
-        if let Some((primary_col, primary_val)) = primary {
-            let indices = rel.lookup(primary_col, primary_val);
-            flat.reserve(indices.len() * n_bv.max(1));
-            for &idx in indices {
-                scan_tuple!(rel.get(idx));
-            }
-        } else {
-            flat.reserve(rel.len() * n_bv.max(1));
-            for tuple in rel.iter_full() {
-                scan_tuple!(tuple);
-            }
-        }
-
-        Some(flat)
-    }
-
-    /// Find aggregation columns that are already bound in the given bindings.
-    fn find_bound_agg_columns(
-        &self,
-        agg: &CAggregation,
-        binding: &Bindings,
-    ) -> Vec<(usize, Value)> {
-        let mut bound = Vec::with_capacity(agg.args.len());
-        for (col, arg) in agg.args.iter().enumerate() {
-            match arg {
-                CAggArg::Var(var_id) => {
-                    if let Some(val) = binding.get(var_id) {
-                        bound.push((col, val.clone()));
-                    }
-                }
-                CAggArg::Expr(expr) => {
-                    // Aggregation-argument evaluation errors are out of scope for the
-                    // condition/head unsupported-expression fix (see `eval_condition`/
-                    // `eval_head_tuple`) — preserved as silent "no value" here, same as
-                    // the historical `Option`-returning behavior.
-                    if let Ok(Some(val)) =
-                        eval_cexpr(expr, binding, Some(&self.type_registry), &self.var_interner)
-                    {
-                        bound.push((col, val));
-                    }
-                }
-            }
-        }
-        bound
-    }
-
-    /// Match aggregation relation arguments against a tuple in place.
-    ///
-    /// Returns `true` if the match succeeded (bindings extended with new vars).
-    /// On failure, rolls back any partial insertions via the undo log.
-    fn match_agg_args(
-        &self,
-        agg: &CAggregation,
-        tuple: &[Value],
-        bindings: &mut Bindings,
-        undo: &mut UndoLog,
-    ) -> bool {
-        if agg.args.len() != tuple.len() {
-            return false;
-        }
-
-        let cp = undo.len();
-        for (arg, value) in agg.args.iter().zip(tuple.iter()) {
-            match arg {
-                CAggArg::Var(var_id) => {
-                    if let Some(existing) = bindings.get(var_id) {
-                        if existing != value {
-                            rollback(bindings, undo, cp);
-                            return false;
-                        }
-                    } else {
-                        bindings.insert(*var_id, value.clone());
-                        undo.push((*var_id, None));
-                    }
-                }
-                CAggArg::Expr(expr) => {
-                    // See `find_bound_agg_columns`: aggregation-arg errors stay silent here.
-                    if let Ok(Some(evaluated)) = eval_cexpr(
-                        expr,
-                        bindings,
-                        Some(&self.type_registry),
-                        &self.var_interner,
-                    ) && evaluated != *value
-                    {
-                        rollback(bindings, undo, cp);
-                        return false;
-                    }
-                }
-            }
-        }
-
-        true
     }
 
     /// Record the first genuinely-unsupported-expression error seen during

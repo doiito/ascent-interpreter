@@ -19,6 +19,7 @@ const USAGE: &str = "Usage: ascent-interpreter [options] [--] [file]
 With no file, start an interactive REPL.
   --jit                 Enable native compilation for eligible strata
   --jit-stats           Enable JIT and print execution statistics to stderr
+  --profile             Print per-stratum and interpreted rule timings to stderr
   --timeout-ms N        Cooperative per-run time limit in milliseconds
   --max-iterations N    Limit fixpoint iterations per stratum (default 10000)
   -h, --help            Show this help";
@@ -27,6 +28,7 @@ With no file, start an interactive REPL.
 struct Options {
     jit: bool,
     stats: bool,
+    profile: bool,
     limit: Option<usize>,
     timeout: Option<std::time::Duration>,
 }
@@ -44,8 +46,37 @@ impl Options {
             engine.set_max_iterations(limit);
         }
         engine.set_timeout(self.timeout);
+        engine.set_profiling(self.profile);
         let result = engine.run();
         engine.materialize();
+        if let Some(profile) = engine.execution_profile() {
+            eprintln!(
+                "profile strata={} reused_plan={}",
+                profile.strata.len(),
+                profile.reused_plan
+            );
+            for layer in &profile.strata {
+                eprintln!(
+                    "  stratum={} path={:?} elapsed_ns={} failed={}",
+                    layer.stratum,
+                    layer.path,
+                    layer.elapsed.as_nanos(),
+                    layer.failed
+                );
+                for rule in &layer.rules {
+                    if let Some(timing) = &rule.timing {
+                        eprintln!(
+                            "    rule={} attempts={} elapsed_ns={}",
+                            rule.rule_index,
+                            timing.attempts,
+                            timing.elapsed.as_nanos()
+                        );
+                    } else {
+                        eprintln!("    rule={} fused", rule.rule_index);
+                    }
+                }
+            }
+        }
         if self.stats {
             self.report(engine);
         }
@@ -106,6 +137,10 @@ fn main() {
                 "--jit" | "--jit-stats" => {
                     opts.jit = true;
                     opts.stats |= arg == "--jit-stats";
+                    continue;
+                }
+                "--profile" => {
+                    opts.profile = true;
                     continue;
                 }
                 "--timeout-ms" => {

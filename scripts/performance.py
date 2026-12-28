@@ -10,6 +10,8 @@ import time
 
 CASES = {"transitive_closure": 100, "triangle_detection": 20}
 MODES = ("interp_run_only", "jit_run_only", "jit_hot", "ascent_macro")
+WORKLOADS = {case: (size, MODES) for case, size in CASES.items()}
+WORKLOADS["plan_reuse"] = (64, ("full", "incremental"))
 SAMPLES = 20
 MAX_RATIO = 1.15
 
@@ -32,10 +34,10 @@ def check(report, baseline=None):
         raise ValueError("a CPU identifier is required to compare baselines")
     if baseline is not None and any(baseline[k] != report[k] for k in ("arch", "cpu", "schema")):
         raise ValueError("baseline requires matching hardware and benchmark schema")
-    for case, size in CASES.items():
+    for case, (size, modes) in WORKLOADS.items():
         prefix = f"{case}/{size}"
         samples = report["median_ns"][prefix]
-        for mode in MODES:
+        for mode in modes:
             value = samples[mode]
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"invalid median for {prefix}/{mode}")
@@ -43,22 +45,22 @@ def check(report, baseline=None):
                 ref = baseline["median_ns"][prefix][mode]
                 if not math.isfinite(ref) or ref <= 0 or value > ref * MAX_RATIO:
                     raise ValueError(f"{prefix}/{mode} exceeds the 15% regression budget or has an invalid baseline")
-        if samples["jit_hot"] >= samples["interp_run_only"]:
+        if "jit_hot" in modes and samples["jit_hot"] >= samples["interp_run_only"]:
             raise ValueError(f"{prefix} hot JIT must outperform the interpreter")
 
 
 def measure():
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-    report = {"schema": 1, "arch": platform.machine(), "cpu": cpu_model(), "median_ns": {}}
-    patterns = [f"{case}/({'|'.join(MODES)})/{size}" for case, size in CASES.items()]
+    report = {"schema": 2, "arch": platform.machine(), "cpu": cpu_model(), "median_ns": {}}
+    patterns = [f"{case}/({'|'.join(modes)})/{size}" for case, (size, modes) in WORKLOADS.items()]
     start = time.time_ns()
     subprocess.run(["cargo", "bench", "--locked", "--offline", "--profile", "release",
                     "--all-features", "--bench", "interpreter", "--", "^(" + "|".join(patterns) + ")$",
                     "--sample-size", str(SAMPLES), "--warm-up-time", "1", "--measurement-time", "2",
                     "--nresamples", "5000", "--noplot"], check=True, timeout=1200)
-    for case, size in CASES.items():
+    for case, (size, modes) in WORKLOADS.items():
         samples = report["median_ns"][f"{case}/{size}"] = {}
-        for mode in MODES:
+        for mode in modes:
             folder = target / "criterion" / case / mode / str(size) / "new"
             estimates, raw = folder / "estimates.json", folder / "sample.json"
             if min(estimates.stat().st_mtime_ns, raw.stat().st_mtime_ns) < start:

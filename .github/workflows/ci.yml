@@ -18,11 +18,7 @@ env:
 
 jobs:
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -39,10 +35,8 @@ jobs:
           fi
           gcc-14 -dumpfullversion
           g++-14 -dumpfullversion
-          echo "CARGO_TARGET_${HOST_ARCH^^}_UNKNOWN_LINUX_GNU_LINKER=gcc-14" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc-14" >> "$GITHUB_ENV"
           cargo fetch --locked
-        env:
-          HOST_ARCH: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }}
       - name: Source policy and gate tests
         run: |
           python3 -B scripts/guard.py
@@ -77,11 +71,40 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: checks-${{ matrix.runner }}
+          name: checks-x86_64
           path: |
             target/*.log
             target/performance*.json
             target/criterion/**/new/*.json
+
+  arm64-qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      QEMU_RESERVED_VA: 16G
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64-musl
+      - name: Prepare user-mode emulation and locked dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static gcc-14 g++-14
+          echo "ASCENT_ARM64_RUNNER=$(command -v qemu-aarch64-static)" >> "$GITHUB_ENV"
+          cargo fetch --locked
+      - name: Check ARM64 functionality under QEMU
+        run: scripts/test-arm64-qemu.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-arm64-qemu
+          path: target/check-arm64-*.log
 
   sanitizer:
     runs-on: ubuntu-24.04
@@ -96,5 +119,14 @@ jobs:
           CC: gcc
           CXX: g++
         run: |
-          cargo +nightly test --locked --target x86_64-unknown-linux-gnu --all-features \
-            --test internal --test jit --test production --test ascent_v081 -- --test-threads=1
+          set -euo pipefail
+          mkdir -p target
+          cargo +nightly fetch --locked
+          cargo +nightly test --no-fail-fast --locked --offline --target x86_64-unknown-linux-gnu --all-features \
+            --test internal --test jit --test production --test ascent_v081 --test runtime -- --test-threads=1 2>&1 | tee target/check-asan.log
+          python3 -B scripts/guard.py asan target/check-asan.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-asan
+          path: target/check-asan.log

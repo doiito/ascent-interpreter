@@ -156,6 +156,8 @@ pub(crate) struct CAggregation {
     pub aggregator_name: String,
     pub percentile: Option<f64>,
     pub independent_columns: bool,
+    pub typed: bool,
+    pub input_type: Option<String>,
     pub bound_vars: Vec<VarId>,
     pub relation: String,
     pub args: Vec<CAggArg>,
@@ -268,6 +270,18 @@ fn compile_aggregation(
     interner: &VarInterner,
 ) -> Result<CAggregation, EvalError> {
     let name = resolve_aggregator_name(&agg.aggregator);
+    for var in &agg.bound_vars {
+        if !agg
+            .args
+            .iter()
+            .any(|arg| matches!(arg, IrExpr::Var(column) if column == var))
+        {
+            return Err(EvalError::InvalidAggregator(format!(
+                "{name}: aggregation variable {var} is not bound in {}",
+                agg.relation
+            )));
+        }
+    }
     let percentile = match name.as_str() {
         "percentile" => {
             let invalid = || {
@@ -284,13 +298,7 @@ fn compile_aggregation(
                 [IrExpr::Lit(IrLit::Int(p, _))] => *p as f64,
                 _ => return Err(invalid()),
             };
-            if !(0.0..100.0).contains(&p)
-                || agg.result_vars.len() != 1
-                || agg.bound_vars.len() != 1
-                || !agg
-                    .args
-                    .iter()
-                    .any(|a| matches!(a, IrExpr::Var(v) if v == &agg.bound_vars[0]))
+            if !(0.0..100.0).contains(&p) || agg.result_vars.len() != 1 || agg.bound_vars.len() != 1
             {
                 return Err(invalid());
             }
@@ -304,17 +312,21 @@ fn compile_aggregation(
             }
             None
         }
+        _ if matches!(agg.aggregator, IrExpr::Var(_)) => None,
         _ => return Err(EvalError::UnknownAggregator(name)),
     };
     // Repeated variables impose equality constraints. The generic matcher
     // checks them while binding each row, the flat projection cannot.
     let mut seen = FxHashSet::default();
-    let independent_columns = agg
-        .args
-        .iter()
-        .all(|arg| matches!(arg, IrExpr::Var(name) if seen.insert(name)));
+    let independent_columns = agg.args.iter().all(|arg| match arg {
+        IrExpr::Var(name) => seen.insert(name),
+        IrExpr::Raw(raw) => raw == "_",
+        _ => false,
+    });
     Ok(CAggregation {
         independent_columns,
+        typed: false,
+        input_type: None,
         result_vars: agg.result_vars.iter().map(|v| interner.intern(v)).collect(),
         aggregator_name: name,
         percentile,

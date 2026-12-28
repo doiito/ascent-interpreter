@@ -45,6 +45,8 @@ def matrix_evidence(targets, matrix=None):
             requirements[key] = suite
     expected = {f"F{feature:02}-{n:02}" for feature, count in enumerate((5, 3, 3, 12), 1)
                 for n in range(1, count + 1)}
+    expected.update({"F05-01", "F05-02", "F05-06", "F05-07", "F06-01", "F06-02", "F06-03"})
+    backlog = {"F05-03", "F05-04", "F05-05"}
     require(requirements.keys() == expected, "incomplete requirements coverage")
     covered, planned, evidence = set(), set(), set()
     for line in matrix.splitlines():
@@ -53,11 +55,11 @@ def matrix_evidence(targets, matrix=None):
         fields = [s.strip() for s in line.strip("|").split("|")]
         require(len(fields) == 5 and all(fields), f"incomplete matrix row: {line}")
         key, capability, status, test, _ = fields
-        if key.startswith("F05-"):
+        if key in backlog:
             require(key not in planned and capability in {"P1", "P2"}, f"invalid backlog row: {key}")
             planned.add(key)
             continue
-        require(key.startswith("F04-") and key in requirements and key not in covered
+        require(key.startswith(("F04-", "F05-", "F06-")) and key in requirements and key not in covered
                 and status in {"已验证", "部分"}, f"invalid compatibility row: {key}")
         suite = requirements[key]
         code = Path(f"tests/{suite}.rs").read_text()
@@ -65,8 +67,8 @@ def matrix_evidence(targets, matrix=None):
                 and (suite, test) not in evidence, f"invalid test evidence: {key} {suite}/{test}")
         covered.add(key)
         evidence.add((suite, test))
-    require(covered == {key for key in expected if key.startswith("F04-")}
-            and planned == {f"F05-{n:02}" for n in range(1, 7)}, "missing compatibility or roadmap row")
+    require(covered == {key for key in expected if key.startswith(("F04-", "F05-", "F06-"))}
+            and planned == backlog, "missing compatibility or roadmap row")
     require(("internal", "native_iteration_timeout_stops_even_initial_advance") in evidence,
             "missing native timeout coverage")
     return evidence
@@ -130,11 +132,17 @@ if __name__ == "__main__":
     suites = inventory()
     if len(sys.argv) == 1:
         check_sources(suites)
-    elif len(sys.argv) == 3 and sys.argv[1] in ("full", "minimal", "F04-full", "F04-minimal"):
+    elif len(sys.argv) == 3 and sys.argv[1] in ("full", "minimal", "asan", "F04-full", "F04-minimal", "F05-full", "F05-minimal"):
         evidence = matrix_evidence(suites)
-        if sys.argv[1].startswith("F04-"):
-            selected = {suite for suite, _ in evidence} | {"syntax_parity", "cli"}
-            suites = {name: counts for name, counts in suites.items() if name in selected}
+        scope = sys.argv[1].split("-")[0]
+        selected = {
+            "F04": {"ascent_v081", "ascent_compat", "comparison", "macro_parity",
+                    "syntax_parity", "engine", "internal", "cli"},
+            "F05": {"runtime", "cli"},
+            "asan": {"internal", "jit", "production", "ascent_v081", "runtime"},
+        }.get(scope)
+        if selected:
+            suites = {name: suites[name] for name in selected}
         check_output(suites, sys.argv[2], sys.argv[1].endswith("minimal"), evidence)
     else:
-        raise SystemExit("usage: guard.py [full|minimal|F04-full|F04-minimal LOG]")
+        raise SystemExit("usage: guard.py [full|minimal|asan|F04-full|F04-minimal|F05-full|F05-minimal LOG]")
