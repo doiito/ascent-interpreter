@@ -6,6 +6,8 @@ Parse and evaluate [Ascent](https://github.com/s-arash/ascent) Datalog rules at 
 
 **Release status.** This is a development candidate. The latest local run passed 443 full-feature and 306 interpreter-only integration tests on native x86-64 and on ARM64 under QEMU, plus 158 x86-64 sanitizer tests with leak detection enabled. Both paired x86-64 comparisons met the 15% regression budget. Both failed the overall variability check on the shared host. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware. See the [recorded measurements](docs/requirements/history.md) before deploying.
 
+The [documentation overview](docs/index.md) links the [CLI guide](docs/guide/getting-started.md), [Rust embedding guide](docs/guide/embedding.md) and [execution architecture](docs/reference/architecture.md).
+
 ## Quick start
 
 Use Rust 1.98.1. The default build includes the native compiler. Evaluation starts in interpreter mode unless the caller enables the JIT.

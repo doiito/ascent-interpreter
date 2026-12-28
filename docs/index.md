@@ -21,13 +21,21 @@ features:
     details: Register your own types with manual constructors or automatic serde-based registration.
   - title: Runtime language support
     details: Use aggregation, negation, disjunction, pattern matching and generators with an optional x86-64 or AArch64 JIT.
+  - title: Compact joins
+    details: Use contiguous neighbor lists for eligible binary i32 joins and opt into ordered parallel evaluation.
+  - title: Execution diagnostics
+    details: Inspect JIT cache hits, compilation and setup times, worker counts and fallback reasons.
 ---
 
-See the [Ascent compatibility matrix](./requirements/ascent-compatibility.md) for tested language features.
+This independent fork is a development candidate. Native x86-64 and ARM64 under QEMU passed the functional checks. The shared host exceeded the variability limit in both performance comparisons. Read the [validation history](./requirements/history.md) and [release checks](./requirements/release.md) before deploying.
+
+See the [Ascent compatibility matrix](./requirements/ascent-compatibility.md) for tested language features and the [optimization design](./requirements/optimization.md) for resource limits.
+
+Start with the [CLI guide](./guide/getting-started.md), [Rust embedding guide](./guide/embedding.md) or [execution architecture](./reference/architecture.md).
 
 ## Quick Example
 
-Compute transitive closure over a graph:
+The bundled `examples/paths.dl` computes transitive closure over a graph.
 
 ```
 relation edge(i32, i32);
@@ -38,27 +46,41 @@ edge(2, 3);
 edge(3, 4);
 
 path(x, y) <-- edge(x, y);
-path(x, z) <-- edge(x, y), path(y, z);
+path(x, z) <-- path(x, y), edge(y, z);
 ```
 
-Run it:
+Run the example in both execution modes.
 
 ```bash
-$ cargo run -- graph.dl
-path: {(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)}
+cargo build --locked --release
+target/release/ascent-interpreter --jit-stats --profile examples/paths.dl
+target/release/ascent-interpreter --join-workers 4 --profile examples/paths.dl
 ```
 
-Or explore interactively in the REPL:
+The first command after the build reports two JIT strata. The second requests up to four workers. This small input uses one. Diagnostics go to stderr. Both runs print the same reachable pairs on stdout.
+
+```text
+path (6 tuples):
+  (1, 2)
+  (1, 3)
+  (1, 4)
+  (2, 3)
+  (2, 4)
+  (3, 4)
+```
+
+Start the executable without a file to explore the same rules in the REPL.
 
 ```
-$ cargo run
+$ target/release/ascent-interpreter
 >> relation edge(i32, i32);
 >> edge(1, 2); edge(2, 3); edge(3, 4);
 >> relation path(i32, i32);
 >> path(x, y) <-- edge(x, y);
->> path(x, z) <-- edge(x, y), path(y, z);
+>> path(x, z) <-- path(x, y), edge(y, z);
 >> :query path(1, _)
-path(1, 2)
-path(1, 3)
-path(1, 4)
+path (3 matches):
+  (1, 2)
+  (1, 3)
+  (1, 4)
 ```

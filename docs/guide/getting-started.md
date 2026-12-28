@@ -64,12 +64,13 @@ Multi-line input is supported — if a line doesn't end with `;`, the REPL waits
 
 ## Querying Relations
 
-Use `:query` (or `:q`) to filter relation contents:
+Use `:query` (or `:q`) to filter relation contents. The two-edge input above produces two matches.
 
 ```
 >> :query path(1, _)
-path(1, 2)
-path(1, 3)
+path (2 matches):
+  (1, 2)
+  (1, 3)
 ```
 
 ### Query Pattern Syntax
