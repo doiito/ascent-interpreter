@@ -274,3 +274,261 @@ fn mutually_recursive_heads_drive_each_other() {
     ))]
     assert_eq!(e.jit_stats().compiled_strata, 2);
 }
+
+#[test]
+fn cleared_recent_indices_are_empty() {
+    use ascent_interpreter::eval::Relation;
+    let mut rel = Relation::new_auto(2, false, &[Some("i32".into()), Some("i32".into())]);
+    rel.insert(vec![Value::I32(5), Value::I32(6)]);
+    assert!(rel.advance());
+    assert_eq!(rel.lookup_recent(0, &Value::I32(5)), &[0]);
+    rel.clear_recent();
+    assert!(rel.lookup_recent(0, &Value::I32(5)).is_empty());
+    assert!(rel.recent_indices().is_empty());
+    assert_eq!(rel.lookup(0, &Value::I32(5)), &[0]);
+    rel.insert(vec![Value::I32(5), Value::I32(7)]);
+    assert!(rel.advance_peek());
+    assert_eq!(rel.lookup_recent(0, &Value::I32(5)), &[1]);
+    rel.clear_recent();
+    assert!(rel.lookup_recent(1, &Value::I32(7)).is_empty());
+    assert!(rel.has_delta());
+}
+
+#[test]
+fn sparse_schedule_reuses_dependencies_and_revisits_shared_writers() {
+    let source = "relation a(i32); relation b(i32); relation c(i32);
+          relation both(i32); relation downstream(i32); relation untouched(i32);
+          both(x) <-- a(x); both(x) <-- b(x);
+          downstream(x) <-- both(x); untouched(x) <-- c(x);";
+    let mut e = engine(source);
+    e.set_profiling(true);
+    let tag = e.intern_source("remove");
+    e.insert_with_source("a", vec![Value::I32(1)], tag).unwrap();
+    e.insert("b", vec![Value::I32(2)]).unwrap();
+    e.insert("c", vec![Value::I32(3)]).unwrap();
+    e.run().unwrap();
+    assert_eq!(e.retract_source(tag), 1);
+    e.insert("b", vec![Value::I32(4)]).unwrap();
+    let changed = e.run_incremental(&["b", "b"], &["a"]).unwrap();
+    assert_eq!(changed.len(), 2);
+    assert!(changed.contains("both") && changed.contains("downstream"));
+    let profile = e.execution_profile().unwrap();
+    assert!(!profile.reused_dependencies);
+    assert_eq!(profile.strata.len(), 3);
+    e.materialize();
+    assert!(e.relation("untouched").unwrap().contains(&[Value::I32(3)]));
+    let out = e.relation("downstream").unwrap();
+    assert_eq!(out.len(), 2);
+    for i in [2, 4] {
+        assert!(out.contains(&[Value::I32(i)]));
+    }
+    e.insert("a", vec![Value::I32(6)]).unwrap();
+    e.run_incremental(&["a"], &[]).unwrap();
+    assert!(e.execution_profile().unwrap().reused_dependencies);
+    assert_eq!(e.execution_profile().unwrap().strata.len(), 2);
+    e.materialize();
+    assert_eq!(e.relation("downstream").unwrap().len(), 3);
+    e.update_program(
+        Program::from_ast(
+            syn::parse_str("relation a(i32); relation fresh(i32); fresh(x) <-- a(x);").unwrap(),
+        )
+        .unwrap(),
+    );
+    e.insert("a", vec![Value::I32(9)]).unwrap();
+    e.run_incremental(&["a"], &[]).unwrap();
+    assert!(!e.execution_profile().unwrap().reused_dependencies);
+    e.materialize();
+    assert!(e.relation("fresh").unwrap().contains(&[Value::I32(9)]));
+}
+
+#[test]
+fn recursive_static_side_reuse_is_scoped_to_one_layer() {
+    for (rule, right) in [
+        ("c(x,z) <-- c(x,y),a(y,z);", true),
+        ("c(x,z) <-- a(x,y),c(y,z);", false),
+    ] {
+        let src = format!(
+            "relation a(i32,i32); relation c(i32,i32);
+             c(x,y) <-- a(x,y); {rule}"
+        );
+        let mut outputs = vec![];
+        for compact in [false, true] {
+            let mut e = engine(&src);
+            e.set_compact_joins(compact);
+            let tag = e.intern_source("bridge");
+            for x in 0..32 {
+                if x == 16 {
+                    e.insert_with_source("a", vec![Value::I32(x), Value::I32(x + 1)], tag)
+                        .unwrap();
+                } else {
+                    e.insert("a", vec![Value::I32(x), Value::I32(x + 1)])
+                        .unwrap();
+                }
+            }
+            e.run().unwrap();
+            e.materialize();
+            assert_eq!(pairs(&e).len(), 528);
+            outputs.push(pairs(&e));
+            let stats = e.join_stats();
+            // 31 productive passes and a final pass with no new rows.
+            assert_eq!(stats.evaluations, if compact { 32 } else { 0 });
+            if compact && right {
+                assert_eq!(stats.adjacency_builds, 1);
+                assert_eq!(stats.adjacency_reuses, 31);
+                assert_eq!(stats.snapshot_reuses, 0);
+            } else if compact {
+                assert_eq!(stats.snapshot_reuses, 31);
+                assert_eq!(stats.adjacency_reuses, 0);
+            } else {
+                assert_eq!(stats.evaluations, 0);
+            }
+            assert_eq!(e.retract_source(tag), 1);
+            e.run_incremental(&[], &["a"]).unwrap();
+            e.materialize();
+            assert_eq!(e.relation("c").unwrap().len(), 256);
+            assert!(
+                !e.relation("c")
+                    .unwrap()
+                    .contains(&[Value::I32(0), Value::I32(32)])
+            );
+            e.insert("a", vec![Value::I32(16), Value::I32(17)]).unwrap();
+            e.run_incremental(&["a"], &[]).unwrap();
+            e.materialize();
+            assert_eq!(e.relation("c").unwrap().len(), 528);
+            assert!(
+                e.relation("c")
+                    .unwrap()
+                    .contains(&[Value::I32(0), Value::I32(32)])
+            );
+        }
+        assert_eq!(outputs[0], outputs[1]);
+    }
+}
+
+#[test]
+fn capacity_fallback_restores_recent_column_before_generic_probe() {
+    let mut e = engine(
+        "relation a(i32,i32); relation c(i32,i32);
+        c(y,y) <-- a(x,y), c(y,z);",
+    );
+    for i in 0..513 {
+        e.insert("a", vec![Value::I32(i), Value::I32(0)]).unwrap();
+    }
+    e.run().unwrap();
+    for i in 1..=513 {
+        e.insert("c", vec![Value::I32(0), Value::I32(i)]).unwrap();
+    }
+    e.run_incremental(&["c"], &[]).unwrap();
+    e.materialize();
+    assert_eq!(e.join_stats().capacity_fallbacks, 1);
+    assert_eq!(e.join_stats().restored_indices, 1);
+    assert_eq!(e.relation("c").unwrap().len(), 514);
+    assert!(
+        e.relation("c")
+            .unwrap()
+            .contains(&[Value::I32(0), Value::I32(0)])
+    );
+}
+
+#[cfg(all(
+    feature = "jit-asm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn native_rebuild_precedes_static_side_reuse() {
+    use ascent_interpreter::eval::SharedJitCompiler;
+    for limit in [0, 2] {
+        let mut e = engine(
+            "relation a(i32,i32); relation c(i32,i32);
+            c(x,y) <-- a(x,y); c(x,z) <-- c(x,y),a(y,z);",
+        );
+        e.set_jit_compiler(SharedJitCompiler::with_cache_limit(limit));
+        let tag = e.intern_source("edge");
+        for x in 0..8 {
+            e.insert("a", vec![Value::I32(x), Value::I32(x + 1)])
+                .unwrap();
+        }
+        e.insert_with_source("a", vec![Value::I32(8), Value::I32(9)], tag)
+            .unwrap();
+        e.run().unwrap();
+        e.materialize();
+        assert_eq!(e.relation("c").unwrap().len(), 45);
+        assert_eq!(e.jit_stats().compiled_strata, limit);
+        assert_eq!(e.join_stats().adjacency_reuses > 0, limit == 0);
+        assert_eq!(e.retract_source(tag), 1);
+        e.run_incremental(&[], &["a"]).unwrap();
+        e.materialize();
+        assert_eq!(e.relation("c").unwrap().len(), 36);
+        assert_eq!(e.jit_stats().compiled_strata, limit);
+        assert_eq!(e.jit_stats().cache_hits, limit);
+        assert_eq!(e.join_stats().adjacency_reuses > 0, limit == 0);
+    }
+}
+
+#[test]
+fn additions_from_sibling_writers_reach_all_consumers() {
+    let source = "relation a(i32); relation b(i32); relation combined(i32);
+        relation out(i32); relation copy(i32);
+        combined(x) <-- a(x); combined(x) <-- b(x);
+        out(x) <-- combined(x); copy(x) <-- combined(x);";
+    let mut e = Engine::new(Program::from_ast(syn::parse_str(source).unwrap()).unwrap());
+    e.run().unwrap();
+    for (a, b) in [(1, 2), (3, 4), (5, 5), (5, 6)] {
+        for (name, value) in [("a", a), ("b", b)] {
+            e.insert(name, vec![Value::I32(value)]).unwrap();
+        }
+        e.run_incremental(&["a", "b"], &[]).unwrap();
+        e.materialize();
+        for name in ["combined", "out", "copy"] {
+            let result = e.relation(name).unwrap();
+            assert_eq!(result.len(), b as usize, "{name}");
+            assert!(!result.has_delta(), "stale delta in {name}");
+            for value in 1..=b {
+                assert!(result.contains(&[Value::I32(value)]));
+            }
+        }
+    }
+}
+
+#[test]
+fn rebuilding_one_branch_preserves_unreported_input_in_another() {
+    let source = "relation a(i32); relation b(i32); relation left(i32); relation right(i32);
+        left(x) <-- a(x); right(x) <-- b(x);";
+    for native in [false, true] {
+        let mut e = engine(source);
+        if native {
+            #[cfg(all(
+                feature = "jit-asm",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            e.enable_jit().unwrap();
+            #[cfg(not(all(
+                feature = "jit-asm",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            continue;
+        }
+        let source = e.intern_source("old");
+        e.insert_with_source("a", vec![Value::I32(1)], source)
+            .unwrap();
+        e.run().unwrap();
+        assert_eq!(e.retract_source(source), 1);
+        e.insert("b", vec![Value::I32(2)]).unwrap();
+        e.run_incremental(&[], &["a"]).unwrap();
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if native {
+            assert_eq!(e.jit_stats().compiled_strata, 1);
+            assert_eq!(e.jit_stats().cache_hits, 1);
+        }
+        e.materialize();
+        assert!(e.relation("left").unwrap().is_empty());
+        assert!(e.relation("right").unwrap().is_empty());
+        assert!(e.relation("b").unwrap().has_delta());
+        e.run_incremental(&["b"], &[]).unwrap();
+        e.materialize();
+        assert!(e.relation("right").unwrap().contains(&[Value::I32(2)]));
+    }
+}

@@ -29,6 +29,7 @@ export default withMermaid(
             { text: "Compatibility", link: "/requirements/ascent-compatibility" },
             { text: "Requirements", link: "/requirements/requirements" },
             { text: "Optimization design", link: "/requirements/optimization" },
+            { text: "Incremental evaluation", link: "/requirements/incremental-optimization" },
             { text: "Validation history", link: "/requirements/history" },
             { text: "Release checks", link: "/requirements/release" },
           ],

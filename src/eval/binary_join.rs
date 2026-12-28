@@ -21,6 +21,12 @@ pub struct JoinStats {
     pub peak_workers: usize,
     pub sparse_indices: usize,
     pub capacity_fallbacks: usize,
+    /// Actual constructions, including work discarded on capacity rejection.
+    pub adjacency_builds: usize,
+    pub adjacency_reuses: usize,
+    pub snapshot_reuses: usize,
+    /// Generic probes that needed the deferred index after routing declined.
+    pub restored_indices: usize,
 }
 
 #[derive(Debug)]
@@ -227,9 +233,62 @@ fn snapshot(
     Ok(Some(rows))
 }
 
+/// Allocated on the calling thread's stack for precisely one stratum.
+/// Reuse only the non-recursive side of a single two-input rule.
+pub(super) struct Round {
+    deferred: bool,
+    static_side: Option<usize>,
+    left: Option<Vec<[i32; 2]>>,
+    right: Option<Adjacency>,
+}
+
+impl Round {
+    pub(super) fn new(rules: &[&CRule], enabled: bool) -> Self {
+        let mut result = Self {
+            deferred: false,
+            static_side: None,
+            left: None,
+            right: None,
+        };
+        if enabled
+            && let [rule] = rules
+            && rule.join.is_some()
+        {
+            result.deferred = true;
+            if let [CBodyItem::Clause(a), CBodyItem::Clause(b)] = rule.body.as_slice() {
+                let name = &rule.heads[0].relation;
+                result.static_side = match (&a.relation == name, &b.relation == name) {
+                    (true, false) => Some(1),
+                    (false, true) => Some(0),
+                    _ => None,
+                };
+            }
+        }
+        result
+    }
+
+    pub(super) fn advance(&self, rel: &mut Relation) -> bool {
+        if self.deferred {
+            rel.advance_rows()
+        } else {
+            rel.advance()
+        }
+    }
+
+    pub(super) fn restore(&self, engine: &mut Engine, rule: &CRule) {
+        if self.deferred
+            && let Some(rel) = engine.relations.get_mut(&rule.heads[0].relation)
+            && !rel.recent_indices().is_empty()
+        {
+            rel.reindex_recent();
+            engine.joins.stats.restored_indices += 1;
+        }
+    }
+}
+
 struct Probe<'a> {
     shape: &'a Shape,
-    index: Adjacency,
+    index: &'a Adjacency,
     membership: FxHashSet<[i32; 2]>,
     timer: RunTimer,
 }
@@ -333,7 +392,12 @@ impl Engine {
         &self.joins.stats
     }
 
-    pub(super) fn binary_join(&mut self, rule: &CRule, recent: bool) -> Result<bool, EvalError> {
+    pub(super) fn binary_join(
+        &mut self,
+        rule: &CRule,
+        recent: bool,
+        round: &mut Round,
+    ) -> Result<bool, EvalError> {
         let Some(plan) = &rule.join else {
             return Ok(false);
         };
@@ -374,11 +438,39 @@ impl Engine {
                 continue;
             }
             let read = |idx: usize| snapshot(inputs[idx], recent && step == idx, self.timer);
-            let Some(left) = read(0)? else {
-                return Ok(false);
+            let mut temp_left = None;
+            let left = if round.static_side == Some(0) && !(recent && step == 0) {
+                &mut round.left
+            } else {
+                &mut temp_left
             };
-            let Some(right) = read(1)? else {
-                return Ok(false);
+            let left = if let Some(rows) = left {
+                self.joins.stats.snapshot_reuses += 1;
+                rows
+            } else {
+                let Some(rows) = read(0)? else {
+                    return Ok(false);
+                };
+                left.insert(rows)
+            };
+
+            let mut temp_right = None;
+            let slot = if round.static_side == Some(1) && !(recent && step == 1) {
+                &mut round.right
+            } else {
+                &mut temp_right
+            };
+            let index = if let Some(index) = slot {
+                self.joins.stats.adjacency_reuses += 1;
+                index
+            } else {
+                let Some(right) = read(1)? else {
+                    return Ok(false);
+                };
+                let index = Adjacency::new(&right, plan.right_key, self.timer)?;
+                self.joins.stats.adjacency_builds += 1;
+                sparse += usize::from(matches!(index.keys, Keys::Sparse(_)));
+                slot.insert(index)
             };
             let membership = if inputs.len() == 3 {
                 let Some(pairs) = read(2)? else {
@@ -394,8 +486,6 @@ impl Engine {
             } else {
                 FxHashSet::default()
             };
-            let index = Adjacency::new(&right, plan.right_key, self.timer)?;
-            sparse += usize::from(matches!(index.keys, Keys::Sparse(_)));
             let probe = Probe {
                 shape: plan,
                 index,
@@ -407,7 +497,7 @@ impl Engine {
                 .workers
                 .min((left.len() / ROWS_PER_WORKER).max(1));
             peak = peak.max(workers);
-            let Some(output) = probe.execute(&left, workers, MAX_OUTPUT - rows.len())? else {
+            let Some(output) = probe.execute(left, workers, MAX_OUTPUT - rows.len())? else {
                 self.timer.check()?;
                 self.joins.stats.capacity_fallbacks += 1;
                 return Ok(false);

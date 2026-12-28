@@ -5,7 +5,7 @@ use crate::eval::error::EvalError;
 use crate::eval::jit_index::{JitDedupTable, jit_dedup_hash};
 use crate::eval::relation::Relation;
 use crate::eval::specialized::{PackedStorage, PackedType};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, Mutex};
 
 #[path = "arm64_emit.rs"]
@@ -93,10 +93,12 @@ pub(crate) fn run(
     }
     let setup = stats.clock();
     // Each generated head has one stable output slot in rule order.
+    let mut written = FxHashSet::default();
     let pending = groups
         .iter()
         .flat_map(|rule| &rule.heads)
         .map(|head| Pending {
+            advance: written.insert(head.relation.as_str()),
             name: &head.relation,
             arity: head.args.len(),
             seen: JitDedupTable::new(head.args.len()),
@@ -145,6 +147,7 @@ const BATCH_WORDS: usize = 256;
 const MAX_RECORD_WORDS: usize = 9;
 
 struct Pending<'a> {
+    advance: bool,
     name: &'a str,
     arity: usize,
     seen: JitDedupTable,
@@ -243,8 +246,13 @@ extern "C" fn advance(frame: &mut Frame<'_>, words: usize) -> bool {
         rel.ensure_interp_synced();
     }
     let mut changed = false;
-    for rel in frame.relations.values_mut() {
-        changed |= rel.advance();
+    // Heads can share a destination. Advance each written relation once
+    // after all producers commit, leaving unrelated input batches alone.
+    for output in &frame.pending {
+        if output.advance {
+            let rel = frame.relations.get_mut(output.name).expect("known output");
+            changed |= rel.advance();
+        }
     }
     frame.iterations.advance(changed)
 }

@@ -58,19 +58,71 @@ def check_quiet(samples):
         raise ValueError("missing or busy physical core, do not use this host for release sampling")
 
 
-def check_host(cpu, root):
-    threads = core_threads(cpu)
+def sample_load(threads):
     before = cpu_ticks()
     samples = {thread: [] for thread in threads}
     for _ in range(4):
         time.sleep(2)
         after = cpu_ticks()
         for thread in threads:
-            samples[thread].append(busy_fraction(before.get(thread, ()), after.get(thread, ())))
+            try:
+                value = busy_fraction(before.get(thread, ()), after.get(thread, ()))
+            except ValueError:
+                # Keep the missing interval evident and fail this core closed.
+                continue
+            samples[thread].append(value)
         before = after
+    return samples
+
+
+def topology(allowed):
+    groups = {}
+    for cpu in sorted(allowed):
+        try:
+            groups[cpu] = core_threads(cpu)
+        except (ValueError, OSError):
+            groups[cpu] = []
+    return groups
+
+
+def eligible_cpus(groups, samples):
+    eligible = []
+    for cpu, threads in groups.items():
+        if cpu not in threads:
+            continue
+        try:
+            check_quiet({t: samples.get(t, []) for t in threads})
+        except ValueError:
+            continue
+        eligible.append(cpu)
+    return sorted(eligible)
+
+
+def scan_cores():
+    groups = topology(os.sched_getaffinity(0))
+    samples = sample_load({thread for group in groups.values() for thread in group})
+    current = topology(os.sched_getaffinity(0))
+    unchanged = {cpu: group for cpu, group in groups.items() if current.get(cpu) == group}
+    eligible = eligible_cpus(unchanged, samples)
+    result = {"cpu": cpu_model(), "start": groups, "end": current,
+              "busy_fractions": samples, "eligible_cpus": eligible}
+    folder = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "measurements" / str(time.time_ns())
+    folder.mkdir(parents=True)
+    output = folder / "cores.json"
+    output.write_text(json.dumps(result, indent=2) + "\n")
+    print(f"Core scan in {output}")
+    print(f"Eligible logical CPUs: {eligible}")
+    return bool(eligible)
+
+
+def check_host(cpu, root):
+    threads = core_threads(cpu)
+    samples = sample_load(threads)
     (root / "preflight.json").write_text(json.dumps(samples, indent=2) + "\n")
     print(f"Core busy fractions: {samples}", flush=True)
     check_quiet(samples)
+    if threads != core_threads(cpu) or cpu not in os.sched_getaffinity(0):
+        raise ValueError("CPU topology or affinity changed during preflight")
     return samples
 
 
@@ -208,8 +260,14 @@ if __name__ == "__main__":
     parser.add_argument("--require-stable", action="store_true")
     parser.add_argument("--require-quiet", action="store_true",
                         help="require an idle physical core before stable release measurements")
+    parser.add_argument("--scan-cores", action="store_true",
+                        help="report idle cores in one eight-second observation without benchmarking")
     parser.add_argument("--output", default=Path("target/performance.json"), type=Path)
     args = parser.parse_args()
+    if args.scan_cores:
+        if args.cpu is not None or args.baseline or args.reference_binary or args.require_stable or args.require_quiet:
+            parser.error("--scan-cores is a standalone observation")
+        raise SystemExit(0 if scan_cores() else 1)
     if args.baseline and args.baseline.resolve() == args.output.resolve():
         parser.error("baseline must be distinct from the output file")
     if args.cpu is not None and args.cpu not in os.sched_getaffinity(0):

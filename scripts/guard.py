@@ -47,6 +47,7 @@ def matrix_evidence(targets, matrix=None):
                 for n in range(1, count + 1)}
     expected.update({"F05-01", "F05-02", "F05-06", "F05-07", "F06-01", "F06-02", "F06-03"})
     expected.update({"F05-03", "F05-04", "F07-01", "F07-02", "F07-03", "F07-04"})
+    expected.update({"F08-01", "F08-02", "F08-03", "F08-04", "F08-05", "F08-06"})
     backlog = {"F05-05"}
     require(requirements.keys() == expected, "incomplete requirements coverage")
     covered, planned, evidence = set(), set(), set()
@@ -60,7 +61,7 @@ def matrix_evidence(targets, matrix=None):
             require(key not in planned and capability in {"P1", "P2"}, f"invalid backlog row: {key}")
             planned.add(key)
             continue
-        require(key.startswith(("F04-", "F05-", "F06-", "F07-")) and key in requirements and key not in covered
+        require(key.startswith(("F04-", "F05-", "F06-", "F07-", "F08-")) and key in requirements and key not in covered
                 and status in {"已验证", "部分"}, f"invalid compatibility row: {key}")
         suite = requirements[key]
         source = Path("scripts/tests/test_gates.py") if suite == "gates" else Path(f"tests/{suite}.rs")
@@ -69,10 +70,12 @@ def matrix_evidence(targets, matrix=None):
                 and (suite, test) not in evidence, f"invalid test evidence: {key} {suite}/{test}")
         covered.add(key)
         evidence.add((suite, test))
-    require(covered == {key for key in expected if key.startswith(("F04-", "F05-", "F06-", "F07-"))}
+    require(covered == {key for key in expected if key.startswith(("F04-", "F05-", "F06-", "F07-", "F08-"))}
             and planned == backlog, "missing compatibility or roadmap row")
     require(("internal", "native_iteration_timeout_stops_even_initial_advance") in evidence,
             "missing native timeout coverage")
+    evidence.update({("optimization", "cleared_recent_indices_are_empty"),
+                     ("optimization", "native_rebuild_precedes_static_side_reuse")})
     return evidence
 
 
@@ -125,6 +128,7 @@ def check_output(targets, log, minimal, evidence=()):
     if minimal:
         # Only native-only evidence is excluded in mixed suites.
         required.discard(("optimization", "one_buffer_per_executed_stratum"))
+        required.discard(("optimization", "native_rebuild_precedes_static_side_reuse"))
         required.discard(("internal", "native_iteration_timeout_stops_even_initial_advance"))
     missing = required - passed
     require(not missing, f"missing passing compatibility evidence: {missing}")
@@ -135,7 +139,7 @@ if __name__ == "__main__":
     suites = inventory()
     if len(sys.argv) == 1:
         check_sources(suites)
-    elif len(sys.argv) == 3 and sys.argv[1] in ("full", "minimal", "asan", "F04-full", "F04-minimal", "F05-full", "F05-minimal", "F07-full", "F07-minimal"):
+    elif len(sys.argv) == 3 and sys.argv[1] in ("full", "minimal", "asan", "F04-full", "F04-minimal", "F05-full", "F05-minimal", "F07-full", "F07-minimal", "F08-full", "F08-minimal"):
         evidence = matrix_evidence(suites)
         scope = sys.argv[1].split("-")[0]
         selected = {
@@ -143,10 +147,11 @@ if __name__ == "__main__":
                     "syntax_parity", "engine", "internal", "cli"},
             "F05": {"runtime", "cli", "optimization"},
             "F07": {"cli", "optimization", "jit", "production", "incremental"},
+            "F08": {"cli", "optimization", "runtime", "production", "incremental", "internal"},
             "asan": {"internal", "jit", "production", "ascent_v081", "runtime", "optimization"},
         }.get(scope)
         if selected:
             suites = {name: suites[name] for name in selected}
         check_output(suites, sys.argv[2], sys.argv[1].endswith("minimal"), evidence)
     else:
-        raise SystemExit("usage: guard.py [full|minimal|asan|F04-full|F04-minimal|F05-full|F05-minimal|F07-full|F07-minimal LOG]")
+        raise SystemExit("usage: guard.py [full|minimal|asan|F04-full|F04-minimal|F05-full|F05-minimal|F07-full|F07-minimal|F08-full|F08-minimal LOG]")

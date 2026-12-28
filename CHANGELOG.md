@@ -4,6 +4,9 @@
 
 ### Added
 
+- A lazy incremental dependency index and counters for recursive join reuse and fallback.
+- A standalone physical core load check with archived samples for each hardware thread.
+
 - Bounded parallel i32 joins with stable output order, compact adjacency storage and capacity fallback.
 - JIT buffer counts and phase timings, plus separate join and cold-start benchmarks.
 - Paired release comparisons, per-sample dispersion checks and retained raw Criterion reports.
@@ -28,6 +31,10 @@
 - Unknown aggregators, unbound aggregate inputs and malformed percentile parameters now fail during engine compilation.
 
 ### Fixed
+
+- Preserve all producers’ additions when several rules write the same relation.
+- Keep pending inputs in independent branches during a partial rebuild, including on AArch64.
+- Clear stale recent-column lookups and restore deferred indices on generic fallback.
 
 - Removed a leaking 24-byte allocation per x86-64 JIT tuple set. Added repeated engine teardown coverage to the leak gate.
 

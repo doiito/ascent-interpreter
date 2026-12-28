@@ -144,7 +144,9 @@ for tuple in engine.relation("path").unwrap().iter() {
 After an initial `run()`, you can add new facts and re-evaluate only the affected strata using `run_incremental()`.
 
 ```rust
-use rustc_hash::FxHashSet;
+use ascent_interpreter::eval::{Engine, Value};
+use ascent_interpreter::ir::Program;
+use ascent_interpreter::syntax::AscentProgram;
 
 let source = r#"
     relation edge(i32, i32);
@@ -155,18 +157,22 @@ let source = r#"
 let ast: AscentProgram = syn::parse_str(source).unwrap();
 let program = Program::from_ast(ast).unwrap();
 let mut engine = Engine::new(program);
+engine.set_profiling(true);
 
 // Initial facts and evaluation
 engine.insert("edge", vec![Value::I32(1), Value::I32(2)]).unwrap();
 engine.insert("edge", vec![Value::I32(2), Value::I32(3)]).unwrap();
 engine.run().unwrap();
+engine.materialize();
 assert_eq!(engine.relation("path").unwrap().len(), 3);
 
 // Add a new edge and re-evaluate incrementally
 engine.insert("edge", vec![Value::I32(3), Value::I32(4)]).unwrap();
 
 let rederived = engine.run_incremental(&["edge"], &[]).unwrap();
-// rederived contains the names of relations that were updated
+assert!(rederived.contains("path"));
+assert!(!engine.execution_profile().unwrap().reused_dependencies);
+engine.materialize();
 assert_eq!(engine.relation("path").unwrap().len(), 6);
 ```
 
@@ -188,8 +194,23 @@ let removed = engine.retract_source(src);
 println!("removed {removed} tuples");
 
 // Re-derive without those facts
-engine.run_incremental(&["edge"], &["edge"]).unwrap();
+engine.run_incremental(&[], &["edge"]).unwrap();
+assert!(engine.execution_profile().unwrap().reused_dependencies);
+engine.materialize();
+assert_eq!(engine.relation("path").unwrap().len(), 6);
 ```
+
+### Parallel join controls
+
+Call `engine.set_join_workers(n)?` with a limit from 1 to 32. Eligible binary i32 equijoins build rule-local snapshots. Each worker reads a disjoint range of the left input. The engine joins all workers and commits results in input order. The default limit is one. Large and skewed outputs may exceed a partition's share of the candidate allowance and fall back to generic evaluation. Use `engine.join_stats()` after a run to check `parallel_evaluations`, `peak_workers` and `capacity_fallbacks`. Use `engine.set_compact_joins(false)` to disable the optimization. See the [design and limits](../requirements/optimization.md).
+
+With profiling enabled, `engine.jit_stats().timings` reports elapsed time in preparation, setup and execution for JIT-enabled builds. The number of new executable buffers is available as `emitted_buffers` even when profiling is disabled.
+
+### Incremental updates and recursive joins
+
+Report added inputs with `engine.run_incremental(&["edge"], &[])?` and removed inputs with `engine.run_incremental(&[], &["edge"])?`. Include all changed inputs that feed a common branch. The engine preserves new rows across multiple writers of the same output. An unrelated input can wait for its own batch. Use separate relations for external input and derived rows.
+
+With profiling enabled, `engine.execution_profile().unwrap().reused_dependencies` distinguishes the initial dependency index build from subsequent incremental uses. In a single recursive join rule, `engine.join_stats()` reports `adjacency_builds`, `adjacency_reuses` and `snapshot_reuses`. The cached side must be read-only in the current layer. The cache expires when that layer returns. If a compact join falls back after advancing recent rows, `restored_indices` counts the generic indices restored before evaluation. See the [incremental design](../requirements/incremental-optimization.md).
 
 ## 5. Custom Types
 
@@ -370,9 +391,3 @@ Exceeding the per-stratum bound returns `EvalError::IterationLimitExceeded`. For
 ### Registered sources
 
 Use `SourceRegistry::register("graph::paths", body)` to register declarations and rules, then call `registry.parse("include_source!(graph::paths);")`. Paths are resolved only in that registry. Duplicate names, missing fragments, nested includes and conflicting relation declarations are errors. See the [compatibility matrix](../requirements/ascent-compatibility.md) for the tested subset.
-
-### Parallel join controls
-
-Call `engine.set_join_workers(n)?` with a limit from 1 to 32. Eligible binary i32 equijoins build rule-local snapshots. Each worker reads a disjoint range of the left input. The engine joins all workers and commits results in input order. The default limit is one. Large and skewed outputs may exceed a partition's share of the candidate allowance and fall back to generic evaluation. Use `engine.join_stats()` after a run to check `parallel_evaluations`, `peak_workers` and `capacity_fallbacks`. Use `engine.set_compact_joins(false)` to disable the optimization. See the [design and limits](../requirements/optimization.md).
-
-With profiling enabled, `engine.jit_stats().timings` reports elapsed time in preparation, setup and execution for JIT-enabled builds. The number of new executable buffers is available as `emitted_buffers` even when profiling is disabled.

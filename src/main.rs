@@ -70,6 +70,13 @@ impl Options {
                 joins.sparse_indices,
                 joins.capacity_fallbacks
             );
+            eprintln!(
+                "  adjacency_builds={} adjacency_reuses={} snapshot_reuses={} restored_indices={}",
+                joins.adjacency_builds,
+                joins.adjacency_reuses,
+                joins.snapshot_reuses,
+                joins.restored_indices
+            );
             for layer in &profile.strata {
                 eprintln!(
                     "  stratum={} path={:?} elapsed_ns={} failed={}",

@@ -112,6 +112,15 @@ class GateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 performance.busy_fraction(zero, bad)
 
+    def test_physical_cores_include_busy_siblings(self):
+        groups = {0: [0, 1], 2: [2], 3: [], 4: [4, 5]}
+        samples = {0: [0] * 4, 1: [0, 0, 0, 0.11], 2: [0.1] * 4, 4: [0] * 4}
+        self.assertEqual(performance.eligible_cpus(groups, samples), [2])
+        samples[1] = [0] * 4
+        samples[2] = [0] * 3
+        self.assertEqual(performance.eligible_cpus(groups, samples), [0])
+        self.assertEqual(performance.eligible_cpus(groups, {}), [])
+
     def test_unstable_distribution(self):
         counts = list(range(1, performance.SAMPLES + 1))
         stable = performance.distribution({"times": [n * 5 for n in counts], "iters": counts})

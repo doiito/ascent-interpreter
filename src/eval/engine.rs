@@ -2,6 +2,8 @@
 
 #[path = "binary_join.rs"]
 pub(super) mod binary_join;
+#[path = "impact.rs"]
+mod impact;
 #[path = "profile.rs"]
 pub(super) mod profile;
 #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
@@ -334,6 +336,7 @@ struct Stratification {
     /// Whether each SCC is monotone (no negation or aggregation).
     /// Monotone SCCs can use delta-only incremental evaluation on pure additions.
     scc_is_monotone: Vec<bool>,
+    dependencies: std::cell::OnceCell<impact::Index>,
 }
 
 impl Stratification {
@@ -387,6 +390,7 @@ impl Stratification {
             scc_writes,
             compiled,
             scc_is_monotone,
+            dependencies: Default::default(),
         })
     }
 }
@@ -970,6 +974,7 @@ impl Engine {
         if let Some(profile) = &mut self.profile {
             profile.strata.clear();
             profile.reused_plan = false;
+            profile.reused_dependencies = false;
         }
         self.materialized = false;
         #[cfg(all(
@@ -1003,9 +1008,10 @@ impl Engine {
         }
 
         self.timer.check()?;
-        // Clear recent/delta so stale data doesn't confuse the next run.
+        // A full call consumed every input. Some native layers advance
+        // only their own outputs, so clear the remaining external deltas.
         for rel in self.relations.values_mut() {
-            rel.clear_recent();
+            rel.finish_input();
         }
         Ok(())
     }
@@ -1034,86 +1040,48 @@ impl Engine {
             return Ok(FxHashSet::default());
         }
 
-        let dirty: FxHashSet<String> = dirty.iter().map(|s| s.to_string()).collect();
-        let retracted: FxHashSet<String> = retracted.iter().map(|s| s.to_string()).collect();
-
         let strat = self.execution_plan()?;
         self.timer.check()?;
-        let Stratification {
-            sccs,
-            scc_reads,
-            scc_writes,
-            compiled,
-            scc_is_monotone,
-            ..
-        } = strat.as_ref();
-
         self.var_count = self.var_interner.len();
-
-        // A relation may have several writers in different SCCs. Clearing
-        // one writer's output requires rerunning all its producers, including
-        // ones earlier in topological order, and their downstream readers.
-        let mut dirty_sccs = vec![false; sccs.len()];
-        let mut current_dirty = dirty;
-        current_dirty.extend(retracted.iter().cloned());
-        let mut rebuild = FxHashSet::default();
-        loop {
-            let previous = (current_dirty.len(), rebuild.len());
-            for idx in 0..sccs.len() {
-                let reads = &scc_reads[idx];
-                let writes = &scc_writes[idx];
-                let shared_output = !writes.is_disjoint(&rebuild);
-                if !shared_output && reads.is_disjoint(&current_dirty) {
-                    continue;
-                }
-                dirty_sccs[idx] = true;
-                current_dirty.extend(writes.iter().cloned());
-                if shared_output
-                    || !scc_is_monotone[idx]
-                    || !reads.is_disjoint(&retracted)
-                    || !reads.is_disjoint(&rebuild)
-                {
-                    rebuild.extend(writes.iter().cloned());
-                }
-            }
-            if previous == (current_dirty.len(), rebuild.len()) {
-                break;
-            }
+        if let Some(profile) = &mut self.profile {
+            profile.reused_dependencies = strat.dependencies.get().is_some();
         }
+        let (layers, rebuild) = strat.affected(dirty, retracted, self.timer)?;
+        let scc_writes = &strat.scc_writes;
+        let compiled = &strat.compiled;
         self.timer.check()?;
-        for name in &rebuild {
+        for &name in &rebuild {
             if let Some(rel) = self.relations.get_mut(name) {
                 rel.clear();
             }
         }
-        // Full evaluation consumes all pending deltas. When a batch mixes
+        // A full layer consumes its input deltas. When a batch mixes
         // full and delta consumers, rescan every affected SCC, clearing only
         // invalidated outputs. Pure additions retain the delta-only path.
         let mut all_rederived = FxHashSet::default();
+        let mut batch_start = FxHashMap::default();
 
-        // Phase 3: walk dirty SCCs in topological order.
-        for (scc_idx, scc_indices) in sccs.iter().enumerate() {
-            if !dirty_sccs[scc_idx] {
-                continue;
-            }
-
+        for scc_idx in layers {
+            let scc_indices = &strat.sccs[scc_idx];
             if !rebuild.is_empty() {
                 self.execute_layer(compiled, scc_idx, scc_indices, None)?;
             } else {
-                // Snapshot counts of owned relations before incremental eval
-                let pre_counts: Vec<(String, usize)> = scc_writes[scc_idx]
-                    .iter()
-                    .filter_map(|name| self.relations.get(name).map(|r| (name.clone(), r.len())))
-                    .collect();
-
-                self.execute_layer(compiled, scc_idx, scc_indices, Some(&scc_writes[scc_idx]))?;
-
-                // Propagate newly-derived tuples as deltas for downstream SCCs
-                for (name, old_count) in pre_counts {
-                    if let Some(rel) = self.relations.get_mut(&name)
-                        && rel.len() > old_count
+                // A later producer consumes its own pending rows on advance.
+                // Publish the entire batch to readers, including the earlier
+                // producers' rows, even when this layer adds only duplicates.
+                let owned = &scc_writes[scc_idx];
+                for name in owned {
+                    if let Some(rel) = self.relations.get(name) {
+                        batch_start.entry(name.as_str()).or_insert(rel.len());
+                    }
+                }
+                self.execute_layer(compiled, scc_idx, scc_indices, Some(owned))?;
+                for name in owned {
+                    if let Some(rel) = self.relations.get_mut(name)
+                        && let Some(&start) = batch_start.get(name.as_str())
+                        && rel.len() > start
                     {
-                        rel.set_delta_range(old_count);
+                        rel.set_delta_range(start);
                     }
                 }
             }
@@ -1123,9 +1091,17 @@ impl Engine {
         }
 
         self.timer.check()?;
-        // Clear recent/delta so stale data doesn't confuse the next run.
-        for rel in self.relations.values_mut() {
-            rel.clear_recent();
+        // A peeked input must remain available to sibling consumers,
+        // but must not be replayed by a future batch.
+        for name in dirty
+            .iter()
+            .chain(retracted)
+            .copied()
+            .chain(all_rederived.iter().map(String::as_str))
+        {
+            if let Some(rel) = self.relations.get_mut(name) {
+                rel.finish_input();
+            }
         }
 
         self.timer.check()?;
@@ -1169,7 +1145,7 @@ impl Engine {
         };
         let measurement = self.start_measurement(key, indices, delta.is_some());
         let result = match delta {
-            Some(owned) => self.run_stratum_incremental(rules, owned),
+            Some(owned) => self.run_stratum_incremental(rules, key, owned),
             None => self.run_stratum(rules, key, indices),
         };
         if let Some(measurement) = measurement {
@@ -1248,33 +1224,25 @@ impl Engine {
             return Ok(());
         }
 
-        // Interpreter fallback: sync interpreter state for all packed relations.
-        // JIT strata skip updating indices/value_data/source_tags; the interpreter
-        // reads those structures, so they must be synced before evaluation begins.
-        #[cfg(feature = "specialized")]
-        {
-            use crate::eval::relation::Relation;
-            for rel in self.relations.values_mut() {
-                if let Relation::Packed(ps) = rel {
-                    ps.ensure_interp_synced();
-                }
-            }
-        }
-
-        // Initial iteration: evaluate all rules once
-        self.interpret_rules(rules, false)?;
-
-        // The full pass consumed all external inputs. Replaying their
-        // deltas repeats every read-only join and rebuilds unused indices.
-        let strat = self.stratification.as_ref().expect("active execution plan");
+        let strat = Rc::clone(self.stratification.as_ref().expect("active execution plan"));
+        let reads = &strat.scc_reads[scc_key];
         let writes = &strat.scc_writes[scc_key];
+        self.sync_layer(reads, writes);
+        let mut round = binary_join::Round::new(rules, self.joins.enabled);
+        self.interpret_rules(rules, false, &mut round)?;
+
+        // A full layer consumed only its own inputs. Other pending input
+        // batches may belong to unrelated branches of the program.
         let mut changed = false;
-        for (name, rel) in &mut self.relations {
-            if writes.contains(name) {
-                changed |= rel.advance();
-            } else {
+        for name in reads.difference(writes) {
+            if let Some(rel) = self.relations.get_mut(name) {
                 changed |= rel.has_delta();
                 rel.finish_input();
+            }
+        }
+        for name in writes {
+            if let Some(rel) = self.relations.get_mut(name) {
+                changed |= round.advance(rel);
             }
         }
 
@@ -1289,15 +1257,28 @@ impl Engine {
             }
             changed = false;
 
-            self.interpret_rules(rules, true)?;
+            self.interpret_rules(rules, true, &mut round)?;
 
-            for rel in self.relations.values_mut() {
-                if rel.advance() {
-                    changed = true;
+            // Only heads can have new rows after the initial full pass.
+            for name in writes {
+                if let Some(rel) = self.relations.get_mut(name) {
+                    changed |= round.advance(rel);
                 }
             }
         }
         Ok(())
+    }
+
+    // Native layers can defer updating packed value and source columns.
+    fn sync_layer(&mut self, reads: &FxHashSet<String>, writes: &FxHashSet<String>) {
+        #[cfg(feature = "specialized")]
+        for name in reads.union(writes) {
+            if let Some(Relation::Packed(storage)) = self.relations.get_mut(name) {
+                storage.ensure_interp_synced();
+            }
+        }
+        #[cfg(not(feature = "specialized"))]
+        let _ = (reads, writes);
     }
 
     /// Run a set of rules incrementally (delta-only, no initial full evaluation).
@@ -1309,32 +1290,26 @@ impl Engine {
     fn run_stratum_incremental(
         &mut self,
         rules: &[&CRule],
+        scc_key: usize,
         owned: &FxHashSet<String>,
     ) -> Result<(), crate::eval::error::EvalError> {
         if rules.is_empty() {
             return Ok(());
         }
 
-        // Sync interpreter state before incremental evaluation.
-        #[cfg(feature = "specialized")]
-        {
-            use crate::eval::relation::Relation;
-            for rel in self.relations.values_mut() {
-                if let Relation::Packed(ps) = rel {
-                    ps.ensure_interp_synced();
-                }
+        let strat = Rc::clone(self.stratification.as_ref().expect("active execution plan"));
+        let reads = &strat.scc_reads[scc_key];
+        self.sync_layer(reads, owned);
+        let mut round = binary_join::Round::new(rules, self.joins.enabled);
+        let mut changed = false;
+        for name in owned {
+            if let Some(rel) = self.relations.get_mut(name) {
+                changed |= round.advance(rel);
             }
         }
-
-        // Initial advance: owned relations consume delta, input relations peek
-        let mut changed = false;
-        for (name, rel) in &mut self.relations {
-            if owned.contains(name) {
-                if rel.advance() {
-                    changed = true;
-                }
-            } else if rel.advance_peek() {
-                changed = true;
+        for name in reads.difference(owned) {
+            if let Some(rel) = self.relations.get_mut(name) {
+                changed |= rel.advance_peek();
             }
         }
 
@@ -1352,17 +1327,19 @@ impl Engine {
                 });
             }
 
-            self.interpret_rules(rules, true)?;
+            self.interpret_rules(rules, true, &mut round)?;
 
             changed = false;
-            for (name, rel) in &mut self.relations {
-                if owned.contains(name) {
-                    if rel.advance() {
-                        changed = true;
+            for name in owned {
+                if let Some(rel) = self.relations.get_mut(name) {
+                    changed |= round.advance(rel);
+                }
+            }
+            if iterations == 1 {
+                for name in reads.difference(owned) {
+                    if let Some(rel) = self.relations.get_mut(name) {
+                        rel.clear_recent();
                     }
-                } else {
-                    // Input relations: clear recent (was peeked), don't advance again
-                    rel.clear_recent();
                 }
             }
 
@@ -1384,13 +1361,17 @@ impl Engine {
         &mut self,
         rule: &CRule,
         use_recent: bool,
+        round: &mut binary_join::Round,
     ) -> Result<(), crate::eval::error::EvalError> {
         if !self.rule_has_input(rule, use_recent) {
             return Ok(());
         }
 
-        if self.joins.enabled && self.binary_join(rule, use_recent)? {
+        if self.joins.enabled && self.binary_join(rule, use_recent, round)? {
             return Ok(());
+        }
+        if use_recent {
+            round.restore(self, rule);
         }
         let derived = self.derive_tuples(rule, use_recent);
 

@@ -26,6 +26,8 @@ Use `--timeout-ms N` for a cooperative per-run time budget and `--max-iterations
 
 Use `--join-workers 4 --profile` to request up to four workers for eligible interpreted binary integer joins. The default is one. The profile reports actual use. Small inputs stay serial. Use `--no-compact-joins` to test generic interpretation. Machine code still has priority if you enable the JIT. Combine `--jit-stats --profile` to inspect emitted buffers and preparation, setup and execution times.
 
+Run `target/release/ascent-interpreter --profile --join-workers 4 examples/paths.dl` after a release build. The three-edge input uses one worker. The fixed edge index is built once and reused twice. The CLI reports `adjacency_builds=1 adjacency_reuses=2` on stderr.
+
 **Help**
 
 ```bash

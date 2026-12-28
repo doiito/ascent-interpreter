@@ -18,13 +18,14 @@
 | `scripts/check.sh feature F05` | runtime、optimization 和 cli 任一模式清单或执行证据缺失，聚合、计划复用和计时回归 |
 | `scripts/check.sh feature F06` | 缺少 QEMU、执行器版本不符、严格交叉检查失败，或 ARM64 功能清单不完整 |
 | `scripts/check.sh feature F07` | 稳定性判定、单入口计数、投影失效、互递归传播、分区合并顺序或容量回退失败 |
+| `scripts/check.sh feature F08` | 最近行失效、多生产者差量、独立分支隔离、缓存计数、容量回退或同核预检失败 |
 | `scripts/check.sh verified` | local 未通过，或默认发布构建、全功能 Release 测试、严格 Rust 文档构建失败 |
 | `scripts/check-arm64-cross.sh` | ARM64 musl 编译或 Clippy 失败。指定 `ASCENT_ARM64_RUNNER` 后还要求两个模式的集成测试全过 |
 | `scripts/check-asan.sh` | 诊断构建检测到越界、释放后访问、泄漏、进程异常退出或六套测试清单不符 |
 | `scripts/check.sh perf` | 缺少新样本、值非法、热 JIT 中位数不低于解释器、提供基线时任一受控项超过预算 |
 | `scripts/check.sh production` | 未指定逻辑 CPU 或审核基线或本机 verified、含泄漏检查的 ASan、同核空闲检查、基线对比任一失败 |
 
-F01 至 F03 的专项命令用于定位，不能替代全量清单。实际执行数量来自测试进程摘要。F04 至 F07 还校验具体函数名与测试进程输出。全功能要求原生计时器用例，纯解释器构建保留同套件中的其他测试。仅 F05-05 尚处于候选阶段，只检查跟踪完整性。
+F01 至 F03 的专项命令用于定位，不能替代全量清单。实际执行数量来自测试进程摘要。F04 至 F08 还校验具体函数名与测试进程输出。全功能要求原生计时器用例，纯解释器构建保留同套件中的其他测试。仅 F05-05 尚处于候选阶段，只检查跟踪完整性。
 
 ## 性能与资源
 
@@ -34,6 +35,8 @@ F01 至 F03 的专项命令用于定位，不能替代全量清单。实际执�
 2. 在相同环境运行 `scripts/check.sh perf --cpu "$ASCENT_PERF_CPU" --require-stable --require-quiet --baseline "$ASCENT_PERF_BASELINE"`。架构、CPU 标识、固定的单个逻辑 CPU、采样配置和报告格式必须匹配。两个版本的十项归一化样本均须满足相对中位绝对偏差不超过 10%。解释、冷 JIT、热 JIT、全量重跑和增量重算的中位数均不得超过基线的 115%。宏结果用于参考。任何一项失败都保留记录，并排查负载和代码变化。
 3. 未来生产审批时在两种架构分别执行 `scripts/check.sh production`，使用各自的审核基线。不得用同一候选生成的文件代替已审核版本基线。工作负载的样本数、并发和阈值不因环境波动而降低。
 4. 归档检查日志、`target/performance*.json`、Criterion 原始样本、ASan 日志、运行器版本及测试清单。机器负载异常时复核原始结果，不覆盖失败证据。
+
+可先运行 `scripts/check.sh perf --scan-cores`。单次观察全部可用 CPU 及同核线程，记录采样前后的拓扑和每段占比到 `target/measurements` 下独立的 `cores.json`。无合格逻辑 CPU 时返回非零。不得将该预检用作基准通过证据。
 
 生产门禁强制 `--require-quiet`。在开始采样前，从 Linux 拓扑读取指定 CPU 的同核线程，连续取四段各两秒的处理器计数。每段每线程非空闲时间占比须不超过 10%，计入 I/O 等待。拒绝不完整、无进展、倒退的计数以及缺少同核记录的旧基线。原始占比存入本次目录的 `preflight.json`。该检查不能代替机器独占和完整的波动检查。
 

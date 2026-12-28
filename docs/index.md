@@ -22,14 +22,14 @@ features:
   - title: Runtime language support
     details: Use aggregation, negation, disjunction, pattern matching and generators with an optional x86-64 or AArch64 JIT.
   - title: Compact joins
-    details: Use contiguous neighbor lists for eligible binary i32 joins and opt into ordered parallel evaluation.
+    details: Reuse read-only input across recursive join rounds and opt into ordered parallel evaluation.
   - title: Execution diagnostics
     details: Inspect JIT cache hits, compilation and setup times, worker counts and fallback reasons.
 ---
 
-This independent fork is a development candidate. Native x86-64 and ARM64 under QEMU passed the functional checks. The shared host exceeded the variability limit in both performance comparisons. Read the [validation history](./requirements/history.md) and [release checks](./requirements/release.md) before deploying.
+This independent fork is a development candidate. Native x86-64 and ARM64 under QEMU passed the functional checks. The latest comparison passed the median budget. The previous build exceeded the variability limit on a shared host. Read the [validation history](./requirements/history.md) and [release checks](./requirements/release.md) before deploying.
 
-See the [Ascent compatibility matrix](./requirements/ascent-compatibility.md) for tested language features and the [optimization design](./requirements/optimization.md) for resource limits.
+See the [Ascent compatibility matrix](./requirements/ascent-compatibility.md) for tested language features and the [optimization design](./requirements/optimization.md) for resource limits. The [incremental design](./requirements/incremental-optimization.md) covers shared outputs and independent updates.
 
 Start with the [CLI guide](./guide/getting-started.md), [Rust embedding guide](./guide/embedding.md) or [execution architecture](./reference/architecture.md).
 

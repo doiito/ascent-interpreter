@@ -37,6 +37,25 @@ fn hash_tuple(tuple: &[Value]) -> u64 {
     hasher.finish()
 }
 
+/// The common case when a source is retracted is an unrelated relation.
+/// Allocate a survivor mask only after locating the first matching row.
+pub(crate) fn survivors(
+    tags: &[SourceId],
+    matches: impl Fn(SourceId) -> bool,
+) -> Option<(Vec<bool>, usize)> {
+    let first = tags.iter().position(|&tag| matches(tag))?;
+    let mut keep = vec![true; tags.len()];
+    keep[first] = false;
+    let mut removed = 1;
+    for (idx, &tag) in tags.iter().enumerate().skip(first + 1) {
+        if matches(tag) {
+            keep[idx] = false;
+            removed += 1;
+        }
+    }
+    Some((keep, removed))
+}
+
 /// Storage for a single relation with per-column indices.
 ///
 /// Tuples are stored in a flat `Vec<Value>` buffer. Tuple `i` occupies
@@ -325,10 +344,15 @@ impl RelationStorage {
 
     /// Move delta to recent, clear delta. Returns true if there were changes.
     pub fn advance(&mut self) -> bool {
-        let had_delta = !self.delta.is_empty();
-        self.recent = std::mem::take(&mut self.delta);
-        self.recent_set = self.recent.iter().copied().collect();
-        // Rebuild per-column indices for recent tuples only
+        std::mem::swap(&mut self.recent, &mut self.delta);
+        self.delta.clear();
+        self.reindex_recent();
+        !self.recent.is_empty()
+    }
+
+    pub(crate) fn reindex_recent(&mut self) {
+        self.recent_set.clear();
+        self.recent_set.extend(self.recent.iter().copied());
         for col_idx in &mut self.recent_col_indices {
             col_idx.clear();
         }
@@ -342,7 +366,6 @@ impl RelationStorage {
                     .push(idx);
             }
         }
-        had_delta
     }
 
     /// Advance delta to recent without consuming delta.
@@ -350,23 +373,9 @@ impl RelationStorage {
     /// Like `advance`, but preserves the delta so downstream strata can still
     /// see it. Used for input relations during incremental stratum evaluation.
     pub fn advance_peek(&mut self) -> bool {
-        let had_delta = !self.delta.is_empty();
-        self.recent = self.delta.clone();
-        self.recent_set = self.recent.iter().copied().collect();
-        for col_idx in &mut self.recent_col_indices {
-            col_idx.clear();
-        }
-        for &idx in &self.recent {
-            let start = idx * self.arity;
-            let end = start + self.arity;
-            for (col, val) in self.data[start..end].iter().enumerate() {
-                self.recent_col_indices[col]
-                    .entry(val.clone())
-                    .or_default()
-                    .push(idx);
-            }
-        }
-        had_delta
+        self.recent.clone_from(&self.delta);
+        self.reindex_recent();
+        !self.recent.is_empty()
     }
 
     /// Set delta to contain indices in [start..self.count).
@@ -384,6 +393,9 @@ impl RelationStorage {
     pub fn clear_recent(&mut self) {
         self.recent.clear();
         self.recent_set.clear();
+        for col in &mut self.recent_col_indices {
+            col.clear();
+        }
     }
 
     /// Remove all data from this relation, resetting it to empty.
@@ -432,11 +444,9 @@ impl RelationStorage {
     /// Rebuilds internal data structures (indices, dedup) from surviving tuples.
     /// Delta and recent are cleared since they reference pre-retraction indices.
     pub fn retract_source(&mut self, source: SourceId) -> usize {
-        let keep: Vec<bool> = self.source_tags.iter().map(|&s| s != source).collect();
-        let removed = keep.iter().filter(|&&k| !k).count();
-        if removed == 0 {
+        let Some((keep, removed)) = survivors(&self.source_tags, |tag| tag == source) else {
             return 0;
-        }
+        };
         self.rebuild_keeping(&keep);
         removed
     }
@@ -445,15 +455,10 @@ impl RelationStorage {
     ///
     /// More efficient than calling `retract_source` in a loop — does a single rebuild pass.
     pub fn retract_sources(&mut self, sources: &rustc_hash::FxHashSet<SourceId>) -> usize {
-        let keep: Vec<bool> = self
-            .source_tags
-            .iter()
-            .map(|s| !sources.contains(s))
-            .collect();
-        let removed = keep.iter().filter(|&&k| !k).count();
-        if removed == 0 {
+        let Some((keep, removed)) = survivors(&self.source_tags, |tag| sources.contains(&tag))
+        else {
             return 0;
-        }
+        };
         self.rebuild_keeping(&keep);
         removed
     }
@@ -741,15 +746,32 @@ impl Relation {
         }
     }
 
+    /// A single compact rule only reads the recent row numbers. Its caller
+    /// must restore column indices before any generic fallback can read them.
+    pub(crate) fn advance_rows(&mut self) -> bool {
+        self.clear_recent();
+        match self {
+            Relation::Generic(r) => std::mem::swap(&mut r.recent, &mut r.delta),
+            #[cfg(feature = "specialized")]
+            Relation::Packed(p) => std::mem::swap(&mut p.recent, &mut p.delta),
+        }
+        !self.recent_indices().is_empty()
+    }
+
+    pub(crate) fn reindex_recent(&mut self) {
+        match self {
+            Relation::Generic(r) => r.reindex_recent(),
+            #[cfg(feature = "specialized")]
+            Relation::Packed(p) => p.reindex_recent(),
+        }
+    }
+
     /// Consume a read-only input after a full pass without building a delta index.
     pub(crate) fn finish_input(&mut self) {
         match self {
             Relation::Generic(r) => {
                 r.delta.clear();
                 r.clear_recent();
-                for col in &mut r.recent_col_indices {
-                    col.clear();
-                }
             }
             #[cfg(feature = "specialized")]
             Relation::Packed(p) => p.finish_input(),

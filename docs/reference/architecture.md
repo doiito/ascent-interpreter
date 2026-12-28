@@ -278,3 +278,9 @@ Run `scripts/check.sh perf` for transitive closure and triangle detection. The r
 The x86-64 backend retains one entry and a matching frame layout for each compiled stratum. A recursive inner probe, negation or aggregate selects the packed entry. Eligible direct projections use the native entry. Packed scans populate only the probed columns. A projection can acquire indices later when its relation becomes an inner input. Both emitters select delta variants from the union of head relations in the stratum.
 
 When the JIT declines a stratum, the interpreter can evaluate eligible binary i32 joins over immutable snapshots. A compact adjacency index groups neighbors by key, using direct offsets for dense ranges and a key map for sparse ones. Workers never receive an engine or a mutable relation. The calling thread merges partitions in input order. Capacity rejection discards uncommitted candidates before generic evaluation. The generic evaluator remains available for all other shapes.
+
+### Dependency propagation
+
+The first nonempty incremental batch builds a reverse index of readers and writers for each relation. Retractions and nonmonotone inputs invalidate consumers. Clearing a shared output also schedules its other producers. The engine processes the affected layers in topological order and republishes each output's complete new range after every writer. A full rescan of one branch preserves pending inputs in independent branches.
+
+For single-rule recursive joins the engine can retain the full left snapshot or the right adjacency index across iterations within the layer. Recent rows always have a separate view. The generic evaluator builds any deferred recent-column index before a fallback probe. The AArch64 callback advances each written relation once, after all staged writes have committed.

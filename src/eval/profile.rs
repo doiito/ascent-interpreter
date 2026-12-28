@@ -41,6 +41,8 @@ pub struct StratumProfile {
 #[derive(Clone, Debug, Default)]
 pub struct ExecutionProfile {
     pub reused_plan: bool,
+    /// An incremental call reused the reverse read/write dependency index.
+    pub reused_dependencies: bool,
     pub strata: Vec<StratumProfile>,
 }
 
@@ -130,11 +132,12 @@ impl Engine {
         &mut self,
         rules: &[&CRule],
         recent: bool,
+        round: &mut super::binary_join::Round,
     ) -> Result<(), EvalError> {
         for (index, rule) in rules.iter().enumerate() {
             self.timer.check()?;
             let start = self.profile.as_ref().map(|_| Instant::now());
-            let outcome = self.evaluate_rule(rule, recent);
+            let outcome = self.evaluate_rule(rule, recent, round);
             if let (Some(start), Some(profile)) = (start, &mut self.profile) {
                 let result = &mut profile.strata.last_mut().expect("active stratum").rules[index];
                 let timing = result.timing.as_mut().expect("interpreted rule");

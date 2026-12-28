@@ -15,7 +15,7 @@ use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use crate::eval::intern;
-use crate::eval::relation::SourceId;
+use crate::eval::relation::{SourceId, survivors};
 use crate::eval::value::{InternTable, Tuple, Value};
 
 /// General-purpose intern table for arbitrary `Value`s.
@@ -737,8 +737,13 @@ impl PackedStorage {
     }
 
     pub fn advance(&mut self) -> bool {
-        let had_delta = !self.delta.is_empty();
-        self.recent = std::mem::take(&mut self.delta);
+        std::mem::swap(&mut self.recent, &mut self.delta);
+        self.delta.clear();
+        self.reindex_recent();
+        !self.recent.is_empty()
+    }
+
+    pub(crate) fn reindex_recent(&mut self) {
         for col_idx in &mut self.recent_col_indices {
             col_idx.clear();
         }
@@ -749,7 +754,6 @@ impl PackedStorage {
                 self.recent_col_indices[col].entry(p).or_default().push(idx);
             }
         }
-        had_delta
     }
 
     /// Advance variant for Stage 4 JIT: skips `recent_col_indices` rebuild.
@@ -976,19 +980,9 @@ impl PackedStorage {
     }
 
     pub fn advance_peek(&mut self) -> bool {
-        let had_delta = !self.delta.is_empty();
-        self.recent = self.delta.clone();
-        for col_idx in &mut self.recent_col_indices {
-            col_idx.clear();
-        }
-        for &idx in &self.recent {
-            let start = idx * self.arity;
-            let end = start + self.arity;
-            for (col, &p) in self.packed_data[start..end].iter().enumerate() {
-                self.recent_col_indices[col].entry(p).or_default().push(idx);
-            }
-        }
-        had_delta
+        self.recent.clone_from(&self.delta);
+        self.reindex_recent();
+        !self.recent.is_empty()
     }
 
     /// Prepare the current stratum before publishing any lookup handles.
@@ -1059,14 +1053,14 @@ impl PackedStorage {
 
     pub(crate) fn finish_input(&mut self) {
         self.delta.clear();
-        self.recent.clear();
-        for col in &mut self.recent_col_indices {
-            col.clear();
-        }
+        self.clear_recent();
     }
 
     pub fn clear_recent(&mut self) {
         self.recent.clear();
+        for col in &mut self.recent_col_indices {
+            col.clear();
+        }
     }
 
     /// A rebuild can change row indices even when the final length is the
@@ -1136,26 +1130,19 @@ impl PackedStorage {
 
     pub fn retract_source(&mut self, source: SourceId) -> usize {
         self.ensure_interp_synced();
-        let keep: Vec<bool> = self.source_tags.iter().map(|&s| s != source).collect();
-        let removed = keep.iter().filter(|&&k| !k).count();
-        if removed == 0 {
+        let Some((keep, removed)) = survivors(&self.source_tags, |tag| tag == source) else {
             return 0;
-        }
+        };
         self.rebuild_keeping(&keep);
         removed
     }
 
     pub fn retract_sources(&mut self, sources: &FxHashSet<SourceId>) -> usize {
         self.ensure_interp_synced();
-        let keep: Vec<bool> = self
-            .source_tags
-            .iter()
-            .map(|s| !sources.contains(s))
-            .collect();
-        let removed = keep.iter().filter(|&&k| !k).count();
-        if removed == 0 {
+        let Some((keep, removed)) = survivors(&self.source_tags, |tag| sources.contains(&tag))
+        else {
             return 0;
-        }
+        };
         self.rebuild_keeping(&keep);
         removed
     }
