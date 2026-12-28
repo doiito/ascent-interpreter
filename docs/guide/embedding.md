@@ -202,7 +202,9 @@ assert_eq!(engine.relation("path").unwrap().len(), 6);
 
 ### Parallel join controls
 
-Call `engine.set_join_workers(n)?` with a limit from 1 to 32. Eligible binary i32 equijoins build rule-local snapshots. Each worker reads a disjoint range of the left input. The engine joins all workers and commits results in input order. The default limit is one. Large and skewed outputs may exceed a partition's share of the candidate allowance and fall back to generic evaluation. Use `engine.join_stats()` after a run to check `parallel_evaluations`, `peak_workers` and `capacity_fallbacks`. Use `engine.set_compact_joins(false)` to disable the optimization. See the [design and limits](../requirements/optimization.md).
+Call `engine.set_join_workers(n)?` with a limit from 1 to 32. Eligible binary i32 equijoins use read-only slices of full packed inputs and copy recent or generic pairs into temporary buffers. Each worker visits a disjoint range of the ordered probe stream. A large neighbor list may span several workers. The engine joins all workers and commits results in input order. The default limit is one.
+
+All workers and delta variants of the current rule evaluation share the same limit of 262,144 accepted candidates before deduplication. On overflow the engine drops these buffers and evaluates the rule generically. Use `engine.join_stats()` after a run to check `packed_views`, `parallel_evaluations`, `peak_workers` and `capacity_fallbacks`. For a single parallel pass, compare `peak_partition_slots` with `parallel_slots` divided by the worker count. The total accumulates across passes while the peak describes a single partition. Use `engine.set_compact_joins(false)` to disable the optimization. See the [design and limits](../requirements/optimization.md).
 
 With profiling enabled, `engine.jit_stats().timings` reports elapsed time in preparation, setup and execution for JIT-enabled builds. The number of new executable buffers is available as `emitted_buffers` even when profiling is disabled.
 

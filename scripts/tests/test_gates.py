@@ -1,4 +1,6 @@
 import copy
+import json
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +20,20 @@ class GateTests(unittest.TestCase):
         self.base["median_ns"]["plan_reuse/64"] = dict(full=20, incremental=10)
         self.now = copy.deepcopy(self.base)
         self.samples = next(iter(self.now["median_ns"].values()))
+
+    def test_atomic_performance_reports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "candidate.json"
+            performance.write_report(path, self.base)
+            self.now["sample"] = 2
+            with path.open() as existing_reader:
+                performance.write_report(path, self.now)
+                self.assertEqual(json.load(existing_reader), self.base)
+            self.assertEqual(json.loads(path.read_text()), self.now)
+            with patch.object(Path, "replace", side_effect=OSError("write failed")), self.assertRaises(OSError):
+                performance.write_report(path, self.base)
+            self.assertEqual(json.loads(path.read_text()), self.now)
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_valid(self):
         performance.check(self.now, self.base)
@@ -72,6 +88,24 @@ class GateTests(unittest.TestCase):
                             "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;")
             with self.assertRaises(SystemExit):
                 guard.check_output({"engine": (1, 1)}, path, False, {("engine", "expected")})
+
+    def test_fuzz_lock_tracks_interpreter(self):
+        package = dict(name="ascent-interpreter", version="1.0.0")
+        harness = dict(name="ascent-fuzz", dependencies=[package["name"]])
+        manifest = dict(dependencies={package["name"]: dict(path="..")},
+                        bin=[dict(name=name, path=f"fuzz_targets/{name}.rs")
+                             for name in ("fuzz_parser", "fuzz_pipeline")])
+        lock = dict(package=[package, harness])
+        guard.check_fuzz_lock(package, manifest, lock)
+        for bad in (dict(manifest, bin=[]), dict(manifest, dependencies={package["name"]: dict(path="../other")})):
+            with self.assertRaises(SystemExit):
+                guard.check_fuzz_lock(package, bad, lock)
+        for rows in ([harness], [package, package, harness],
+                     [dict(package, version="0.9.0"), harness],
+                     [package, dict(harness, dependencies=["retired-package"])],
+                     [dict(package, source="registry"), harness]):
+            with self.assertRaises(SystemExit):
+                guard.check_fuzz_lock(package, manifest, dict(package=rows))
 
     def test_reference_drift(self):
         import tomllib

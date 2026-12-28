@@ -25,6 +25,9 @@
 
 ### Changed
 
+- Balance parallel joins by neighbor count, split large groups in order and share the candidate budget across partitions and delta passes.
+- Read full packed i32 pairs directly and commit private result buffers in order. Inspect `packed_views`, `parallel_slots` and `peak_partition_slots` with `--profile`.
+
 - Consolidated contributor guidance in `AGENTS.md`. Removed superseded planning notes, the old development shell, the auto-staging hook and worktree scripts that shared build outputs.
 
 - Emit one x86-64 entry per stratum, prepare indices on demand and prune read-only delta variants on both architectures.
@@ -36,6 +39,10 @@
 - Unknown aggregators, unbound aggregate inputs and malformed percentile parameters now fail during engine compilation.
 
 ### Fixed
+
+- Publish performance reports atomically so a reader never observes a truncated JSON update.
+
+- Updated the standalone parser harness lockfile after the single-crate migration. CI now checks both entry points against the current local interpreter.
 
 - Preserve all producers’ additions when several rules write the same relation.
 - Keep pending inputs in independent branches during a partial rebuild, including on AArch64.

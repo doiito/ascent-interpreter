@@ -32,6 +32,21 @@ def check_reference_versions(cargo, lock):
         require(versions == [version], f"unexpected lockfile versions for {name}: {versions}")
 
 
+def check_fuzz_lock(package, harness, lock):
+    dependency = harness["dependencies"].get(package["name"])
+    require(isinstance(dependency, dict) and dependency.get("path") == "..",
+            "the parser harness must use the interpreter in this checkout")
+    binaries = {(entry["name"], entry["path"]) for entry in harness.get("bin", [])}
+    require(binaries == {(name, f"fuzz_targets/{name}.rs") for name in ("fuzz_parser", "fuzz_pipeline")},
+            "review the parser harness entry points")
+    local = [entry for entry in lock["package"] if "source" not in entry]
+    roots = [entry for entry in local if entry["name"] == package["name"]]
+    tools = [entry for entry in local if entry["name"] == "ascent-fuzz"]
+    require(len(roots) == len(tools) == 1 and roots[0]["version"] == package["version"]
+            and package["name"] in tools[0].get("dependencies", []),
+            "refresh fuzz/Cargo.lock for the current interpreter package")
+
+
 def matrix_evidence(targets, matrix=None):
     scripts = {"gates": "test_gates.py", "release": "test_release.py"}
     if matrix is None:
@@ -47,11 +62,14 @@ def matrix_evidence(targets, matrix=None):
     expected = {f"F{feature:02}-{n:02}" for feature, count in enumerate((5, 3, 3, 12), 1)
                 for n in range(1, count + 1)}
     expected.update({"F05-01", "F05-02", "F05-06", "F05-07", "F06-01", "F06-02", "F06-03"})
-    expected.update({"F05-03", "F05-04", "F07-01", "F07-02", "F07-03", "F07-04"})
+    expected.update({"F05-03", "F05-04", "F07-01", "F07-02", "F07-03", "F07-04", "F07-05"})
     expected.update({"F08-01", "F08-02", "F08-03", "F08-04", "F08-05", "F08-06"})
     expected.update({"F09-01", "F09-02", "F09-03", "F09-04"})
+    expected.update({"F10-01", "F10-02", "F10-03", "F10-04", "F10-05"})
+    expected.add("F11-01")
     backlog = {"F05-05"}
     require(requirements.keys() == expected, "incomplete requirements coverage")
+    tracked = {key for key in expected if not key.startswith(("F01-", "F02-", "F03-"))}
     covered, planned, evidence = set(), set(), set()
     for line in matrix.splitlines():
         if not line.startswith("| F"):
@@ -63,7 +81,7 @@ def matrix_evidence(targets, matrix=None):
             require(key not in planned and capability in {"P1", "P2"}, f"invalid backlog row: {key}")
             planned.add(key)
             continue
-        require(key.startswith(("F04-", "F05-", "F06-", "F07-", "F08-", "F09-")) and key in requirements and key not in covered
+        require(key in tracked and key not in covered
                 and status in {"已验证", "部分"}, f"invalid compatibility row: {key}")
         suite = requirements[key]
         source = Path("scripts/tests", scripts[suite]) if suite in scripts else Path(f"tests/{suite}.rs")
@@ -72,8 +90,7 @@ def matrix_evidence(targets, matrix=None):
                 and (suite, test) not in evidence, f"invalid test evidence: {key} {suite}/{test}")
         covered.add(key)
         evidence.add((suite, test))
-    require(covered == {key for key in expected if key.startswith(("F04-", "F05-", "F06-", "F07-", "F08-", "F09-"))}
-            and planned == backlog, "missing compatibility or roadmap row")
+    require(covered == tracked and planned == backlog, "missing compatibility or roadmap row")
     require(("internal", "native_iteration_timeout_stops_even_initial_advance") in evidence,
             "missing native timeout coverage")
     evidence.update({("optimization", "cleared_recent_indices_are_empty"),
@@ -104,6 +121,8 @@ def check_sources(targets):
             and cargo["package"]["edition"] == "2024" and cargo["workspace"]["resolver"] == "3",
             "toolchain and workspace policy diverged")
     check_reference_versions(cargo, tomllib.loads(Path("Cargo.lock").read_text()))
+    check_fuzz_lock(cargo["package"], tomllib.loads(Path("fuzz/Cargo.toml").read_text()),
+                    tomllib.loads(Path("fuzz/Cargo.lock").read_text()))
     matrix_evidence(targets)
 
 
@@ -131,29 +150,36 @@ def check_output(targets, log, minimal, evidence=()):
         # Only native-only evidence is excluded in mixed suites.
         required.discard(("optimization", "one_buffer_per_executed_stratum"))
         required.discard(("optimization", "native_rebuild_precedes_static_side_reuse"))
+        required.discard(("optimization", "parallel_fallback_after_jit_declines_matches_native_output"))
         required.discard(("internal", "native_iteration_timeout_stops_even_initial_advance"))
     missing = required - passed
     require(not missing, f"missing passing compatibility evidence: {missing}")
     print(f"Verified {sum(actual.values())} integration tests in {len(actual)} suites")
 
 
+FEATURE_SUITES = {
+    "F04": {"ascent_v081", "ascent_compat", "comparison", "macro_parity",
+            "syntax_parity", "engine", "internal", "cli"},
+    "F05": {"runtime", "cli", "optimization"},
+    "F07": {"cli", "optimization", "jit", "production", "incremental"},
+    "F08": {"cli", "optimization", "runtime", "production", "incremental", "internal"},
+    "F10": {"cli", "optimization", "incremental", "production"},
+}
+ASAN_SUITES = {"internal", "jit", "production", "ascent_v081", "runtime", "optimization"}
+
+
 if __name__ == "__main__":
     suites = inventory()
+    modes = {"full": None, "minimal": None, "asan": ASAN_SUITES}
+    for scope, selected in FEATURE_SUITES.items():
+        for config in ("full", "minimal"):
+            modes[f"{scope}-{config}"] = selected
     if len(sys.argv) == 1:
         check_sources(suites)
-    elif len(sys.argv) == 3 and sys.argv[1] in ("full", "minimal", "asan", "F04-full", "F04-minimal", "F05-full", "F05-minimal", "F07-full", "F07-minimal", "F08-full", "F08-minimal"):
+    elif len(sys.argv) == 3 and sys.argv[1] in modes:
         evidence = matrix_evidence(suites)
-        scope = sys.argv[1].split("-")[0]
-        selected = {
-            "F04": {"ascent_v081", "ascent_compat", "comparison", "macro_parity",
-                    "syntax_parity", "engine", "internal", "cli"},
-            "F05": {"runtime", "cli", "optimization"},
-            "F07": {"cli", "optimization", "jit", "production", "incremental"},
-            "F08": {"cli", "optimization", "runtime", "production", "incremental", "internal"},
-            "asan": {"internal", "jit", "production", "ascent_v081", "runtime", "optimization"},
-        }.get(scope)
-        if selected:
+        if selected := modes[sys.argv[1]]:
             suites = {name: suites[name] for name in selected}
         check_output(suites, sys.argv[2], sys.argv[1].endswith("minimal"), evidence)
     else:
-        raise SystemExit("usage: guard.py [full|minimal|asan|F04-full|F04-minimal|F05-full|F05-minimal|F07-full|F07-minimal|F08-full|F08-minimal LOG]")
+        raise SystemExit(f"usage: guard.py [{'|'.join(modes)} LOG]")

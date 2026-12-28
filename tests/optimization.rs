@@ -532,3 +532,172 @@ fn rebuilding_one_branch_preserves_unreported_input_in_another() {
         assert!(e.relation("right").unwrap().contains(&[Value::I32(2)]));
     }
 }
+
+#[test]
+fn hot_key_uses_the_whole_join_budget() {
+    let mut e = engine(
+        "relation a(i32,i32); relation b(i32,i32); relation c(i32,i32);
+        c(x,y) <-- a(x,y), b(y,z);",
+    );
+    e.set_join_workers(4).unwrap();
+    for x in 0..4096 {
+        let key = if x < 1024 { i32::MIN } else { i32::MAX };
+        e.insert("a", vec![Value::I32(x), Value::I32(key)]).unwrap();
+    }
+    for z in -64..64 {
+        e.insert("b", vec![Value::I32(i32::MIN), Value::I32(z)])
+            .unwrap();
+    }
+    e.run().unwrap();
+    e.materialize();
+    assert_eq!(
+        pairs(&e),
+        (0..1024)
+            .map(|x| vec![Value::I32(x), Value::I32(i32::MIN)])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(e.join_stats().capacity_fallbacks, 0);
+    assert_eq!(e.join_stats().peak_workers, 4);
+    assert_eq!(e.join_stats().parallel_slots, 1024 * 128 + 3072);
+    assert_eq!(e.join_stats().peak_partition_slots, (1024 * 128 + 3072) / 4);
+}
+
+#[test]
+fn filtered_join_shares_the_exact_candidate_limit() {
+    for threshold in [2048, 2049] {
+        let mut e = engine(
+            "relation a(i32,i32); relation b(i32,i32); relation c(i32,i32);
+            c(x,y) <-- a(x,y), b(y,z), if x < y;",
+        );
+        e.set_join_workers(3).unwrap();
+        for x in 0..4096 {
+            e.insert("a", vec![Value::I32(x), Value::I32(threshold)])
+                .unwrap();
+        }
+        for z in 0..128 {
+            e.insert("b", vec![Value::I32(threshold), Value::I32(z)])
+                .unwrap();
+        }
+        e.run().unwrap();
+        e.materialize();
+        assert_eq!(
+            pairs(&e),
+            (0..threshold)
+                .map(|x| vec![Value::I32(x), Value::I32(threshold)])
+                .collect::<Vec<_>>()
+        );
+        let reject = threshold > 2048;
+        assert_eq!(e.join_stats().capacity_fallbacks, usize::from(reject));
+        assert_eq!(e.join_stats().parallel_evaluations, usize::from(!reject));
+    }
+}
+
+#[test]
+fn several_workers_can_split_one_neighbor_list_in_order() {
+    let mut e = engine(JOIN);
+    e.set_join_workers(4).unwrap();
+    for x in 0..4096 {
+        let y = if x == 13 { i32::MIN } else { 42 };
+        e.insert("a", vec![Value::I32(x), Value::I32(y)]).unwrap();
+    }
+    for z in -8192..8193 {
+        e.insert("b", vec![Value::I32(i32::MIN), Value::I32(z)])
+            .unwrap();
+    }
+    // Include an absent sparse key and split at three nonzero offsets.
+    e.insert("b", vec![Value::I32(i32::MAX), Value::I32(33)])
+        .unwrap();
+    e.run().unwrap();
+    e.materialize();
+    let stats = e.join_stats();
+    assert_eq!(stats.peak_workers, 4);
+    assert_eq!(stats.parallel_slots, 16385 + 4095);
+    assert_eq!(stats.peak_partition_slots, 5120);
+    assert_eq!(stats.sparse_indices, 1);
+    assert_eq!(stats.capacity_fallbacks, 0);
+    let out = e.relation("c").unwrap();
+    assert_eq!(out.len(), 16385);
+    for (row, z) in out.iter().zip(-8192..8193) {
+        assert_eq!(row, [Value::I32(13), Value::I32(z)]);
+    }
+}
+
+#[test]
+fn packed_views_preserve_signed_membership_and_retractions() {
+    let mut e = engine(
+        "relation a(i32,i32); relation b(i32,i32);
+        relation m(i32,i32); relation c(i32,i32);
+        c(x,z) <-- a(x,y), b(y,z), m(x,z), if x < z;",
+    );
+    let source = e.intern_source("membership");
+    e.insert("a", vec![Value::I32(i32::MIN), Value::I32(-1)])
+        .unwrap();
+    for z in [i32::MIN, -2, 0, i32::MAX] {
+        e.insert("b", vec![Value::I32(-1), Value::I32(z)]).unwrap();
+        e.insert_with_source("m", vec![Value::I32(i32::MIN), Value::I32(z)], source)
+            .unwrap();
+    }
+    e.run().unwrap();
+    e.materialize();
+    assert_eq!(
+        pairs(&e),
+        [-2, 0, i32::MAX].map(|z| vec![Value::I32(i32::MIN), Value::I32(z)])
+    );
+    assert_eq!(
+        e.join_stats().packed_views,
+        if cfg!(feature = "specialized") { 3 } else { 0 }
+    );
+    assert_eq!(e.retract_source(source), 4);
+    e.run_incremental(&[], &["m"]).unwrap();
+    e.materialize();
+    assert!(pairs(&e).is_empty());
+    e.insert("m", vec![Value::I32(i32::MIN), Value::I32(0)])
+        .unwrap();
+    e.run_incremental(&["m"], &[]).unwrap();
+    e.materialize();
+    assert_eq!(pairs(&e), vec![vec![Value::I32(i32::MIN), Value::I32(0)]]);
+    assert_eq!(
+        e.join_stats().packed_views,
+        if cfg!(feature = "specialized") { 2 } else { 0 }
+    );
+}
+
+#[cfg(all(
+    feature = "jit-asm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn parallel_fallback_after_jit_declines_matches_native_output() {
+    use ascent_interpreter::eval::SharedJitCompiler;
+    for (key, limit) in [(-2, 0), (-2, 1), (-1, 1)] {
+        let mut e = engine(JOIN);
+        e.set_join_workers(3).unwrap();
+        e.set_jit_compiler(SharedJitCompiler::with_cache_limit(limit));
+        for x in 0..3072 {
+            e.insert("a", vec![Value::I32(x), Value::I32(key)]).unwrap();
+        }
+        e.insert("b", vec![Value::I32(key), Value::I32(i32::MIN)])
+            .unwrap();
+        e.run().unwrap();
+        e.materialize();
+        let reserved = cfg!(target_arch = "x86_64") && key == -1;
+        let fallback = limit == 0 || reserved;
+        assert_eq!(e.jit_stats().compiled_strata, usize::from(!fallback));
+        assert_eq!(e.jit_stats().fallback_strata.len(), usize::from(fallback));
+        if fallback {
+            let reason = if reserved {
+                "reserved empty key"
+            } else {
+                "cache limit"
+            };
+            assert!(e.jit_stats().fallback_strata[0].1.contains(reason));
+        }
+        assert_eq!(e.join_stats().peak_workers, if fallback { 3 } else { 0 });
+        assert_eq!(e.join_stats().packed_views, if fallback { 2 } else { 0 });
+        let out = e.relation("c").unwrap();
+        assert_eq!(out.len(), 3072);
+        for x in 0..3072 {
+            assert!(out.contains(&[Value::I32(x), Value::I32(i32::MIN)]));
+        }
+    }
+}

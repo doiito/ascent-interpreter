@@ -8,7 +8,7 @@ incremental 16 16
 internal 58 36
 jit 62 0
 macro_parity 11 0
-optimization 17 14
+optimization 22 18
 production 7 0
 proptest_syntax 21 21
 runtime 12 9

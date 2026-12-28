@@ -4,7 +4,7 @@
 
 ## 维护者操作
 
-1. 修改 `Cargo.toml` 中的版本，按相同版本更新 `Cargo.lock` 的本包条目。核对 `cargo metadata --locked --offline --no-deps --format-version 1`，将本次变更从 `CHANGELOG.md` 的 Unreleased 移到对应版本，复核 README 和兼容性记录。合入目标提交后再演练。
+1. 修改 `Cargo.toml` 中的版本，按相同版本更新 `Cargo.lock` 和 `fuzz/Cargo.lock` 的本包条目，运行 `scripts/check.sh feature F11` 核对独立工程。核对 `cargo metadata --locked --offline --no-deps --format-version 1`，将本次变更从 `CHANGELOG.md` 的 Unreleased 移到对应版本，复核 README 和兼容性记录。合入目标提交后再演练。
 2. 在 [Release 工作流](https://github.com/doiito/ascent-interpreter/actions/workflows/release.yml) 的 Run workflow 中选分支，或运行下方命令。等待 version、quality、assemble 通过，确认 publish 为 skipped。在同一次运行的 Artifacts 中下载 `release-assets` 并核对提交、两个压缩包和校验和。演练只产生 Actions 临时附件。
 3. 对同一已复核提交推送版本标签。标签名以小写 `v` 开头，严格匹配包版本。下例从当前已检出的清单取值，仅在决定对外发布后执行第二组命令。不要重复使用标签。
 

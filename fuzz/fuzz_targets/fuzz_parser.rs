@@ -1,4 +1,4 @@
-//! Fuzz the ascent-syntax parser with arbitrary strings.
+//! Fuzz the interpreter parser with arbitrary strings.
 //!
 //! Goal: find panics, stack overflows, or infinite loops in the parser.
 //! The parser should either return Ok or Err — never panic.

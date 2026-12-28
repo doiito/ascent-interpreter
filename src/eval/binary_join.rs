@@ -6,7 +6,16 @@ use super::{
     Relation, RunTimer, Value,
 };
 use crate::eval::compiled::{CBinOp, CExpr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+
+#[path = "binary_join/partition.rs"]
+mod partition;
+use partition::Part;
+
+// Match the packed storage's bit representation. Cast back before signed
+// key arithmetic, filtering or emitting an interpreter result.
+type Pair = [u32; 2];
 
 const MAX_ROWS: usize = 1 << 20;
 const MAX_OUTPUT: usize = 1 << 18;
@@ -27,6 +36,12 @@ pub struct JoinStats {
     pub snapshot_reuses: usize,
     /// Generic probes that needed the deferred index after routing declined.
     pub restored_indices: usize,
+    /// Full inputs read directly from packed storage, without copying pairs.
+    pub packed_views: usize,
+    /// Neighbor probes plus one slot per left row without a match.
+    pub parallel_slots: u64,
+    /// Largest single partition of any completed parallel pass.
+    pub peak_partition_slots: u64,
 }
 
 #[derive(Debug)]
@@ -60,14 +75,14 @@ struct Adjacency {
 }
 
 impl Adjacency {
-    fn new(rows: &[[i32; 2]], col: usize, timer: RunTimer) -> Result<Self, EvalError> {
+    fn new(rows: &[Pair], col: usize, timer: RunTimer) -> Result<Self, EvalError> {
         let (mut lo, mut hi) = (i32::MAX, i32::MIN);
         for (i, row) in rows.iter().enumerate() {
             if i % 1024 == 0 {
                 timer.check()?;
             }
-            lo = lo.min(row[col]);
-            hi = hi.max(row[col]);
+            lo = lo.min(row[col] as i32);
+            hi = hi.max(row[col] as i32);
         }
         let span = (i64::from(hi) - i64::from(lo) + 1).max(0) as u64;
         let (keys, groups) = if span <= 2 * rows.len() as u64 {
@@ -79,7 +94,7 @@ impl Adjacency {
                     timer.check()?;
                 }
                 let id = slots.len();
-                slots.entry(row[col]).or_insert(id);
+                slots.entry(row[col] as i32).or_insert(id);
             }
             let len = slots.len();
             (Keys::Sparse(slots), len)
@@ -93,7 +108,7 @@ impl Adjacency {
             if i % 1024 == 0 {
                 timer.check()?;
             }
-            offsets[slot(row[col]) + 1] += 1;
+            offsets[slot(row[col] as i32) + 1] += 1;
         }
         for i in 1..offsets.len() {
             if i % 1024 == 0 {
@@ -107,9 +122,9 @@ impl Adjacency {
             if i % 1024 == 0 {
                 timer.check()?;
             }
-            let end = &mut offsets[slot(row[col]) + 1];
+            let end = &mut offsets[slot(row[col] as i32) + 1];
             *end -= 1;
-            neighbors[*end] = row[1 - col];
+            neighbors[*end] = row[1 - col] as i32;
         }
         offsets.rotate_left(1);
         offsets[groups] = rows.len();
@@ -212,11 +227,34 @@ impl Shape {
     }
 }
 
-fn snapshot(
-    rel: &Relation,
+fn snapshot<'a>(
+    rel: &'a Relation,
     recent: bool,
     timer: RunTimer,
-) -> Result<Option<Vec<[i32; 2]>>, EvalError> {
+    buffer: &'a mut Option<Vec<Pair>>,
+    stats: &mut JoinStats,
+) -> Result<Option<&'a [Pair]>, EvalError> {
+    #[cfg(feature = "specialized")]
+    if !recent && let Relation::Packed(storage) = rel {
+        use crate::eval::specialized::PackedType;
+        if !matches!(
+            storage.col_types.as_slice(),
+            [PackedType::I32, PackedType::I32]
+        ) {
+            return Ok(None);
+        }
+        let (pairs, remainder) = storage.packed_data.as_chunks::<2>();
+        if !remainder.is_empty() || pairs.len() != storage.len() {
+            return Ok(None);
+        }
+        stats.packed_views += 1;
+        return Ok(Some(pairs));
+    }
+    #[cfg(not(feature = "specialized"))]
+    let _ = stats;
+    if let Some(rows) = buffer {
+        return Ok(Some(rows));
+    }
     let ids = rel.recent_indices();
     let n = if recent { ids.len() } else { rel.len() };
     let mut rows = Vec::with_capacity(n);
@@ -224,13 +262,12 @@ fn snapshot(
         if i % 1024 == 0 {
             timer.check()?;
         }
-        let tuple = rel.get(idx);
-        let [Value::I32(a), Value::I32(b)] = tuple else {
+        let [Value::I32(a), Value::I32(b)] = rel.get(idx) else {
             return Ok(None);
         };
-        rows.push([*a, *b]);
+        rows.push([*a as u32, *b as u32]);
     }
-    Ok(Some(rows))
+    Ok(Some(buffer.insert(rows)))
 }
 
 /// Allocated on the calling thread's stack for precisely one stratum.
@@ -238,7 +275,8 @@ fn snapshot(
 pub(super) struct Round {
     deferred: bool,
     static_side: Option<usize>,
-    left: Option<Vec<[i32; 2]>>,
+    left: Option<Vec<Pair>>,
+    seen_left: bool,
     right: Option<Adjacency>,
 }
 
@@ -248,6 +286,7 @@ impl Round {
             deferred: false,
             static_side: None,
             left: None,
+            seen_left: false,
             right: None,
         };
         if enabled
@@ -295,16 +334,50 @@ struct Probe<'a> {
 
 type Output = Vec<[i32; 3]>;
 
+// Each pass adds private output buffers. Keep them in input order until
+// every delta pass succeeds, then consume them directly without a merge copy.
+#[derive(Default)]
+struct Candidates {
+    first: Output,
+    rest: Vec<Output>,
+    len: usize,
+    slots: u64,
+    peak: u64,
+}
+
+impl Candidates {
+    fn push(&mut self, rows: Output) {
+        self.len += rows.len();
+        if self.first.is_empty() {
+            self.first = rows;
+        } else if !rows.is_empty() {
+            self.rest.push(rows);
+        }
+    }
+}
+
 impl Probe<'_> {
-    fn scan(&self, left: &[[i32; 2]], budget: usize) -> Result<Option<Output>, EvalError> {
+    fn scan(
+        &self,
+        part: Part<'_>,
+        budget: usize,
+        shared: Option<&AtomicUsize>,
+    ) -> Result<Option<Output>, EvalError> {
         let mut out = Vec::new();
         let plan = self.shape;
-        for (i, &[x, y]) in left.iter().enumerate() {
+        for (i, pair) in part.left.iter().enumerate() {
             if i % 1024 == 0 {
                 self.timer.check()?;
             }
-            let key = [x, y][plan.left_key];
-            for (n, &z) in self.index.get(key).iter().enumerate() {
+            let [x, y] = pair.map(|v| v as i32);
+            let mut neighbors = self.index.get([x, y][plan.left_key]);
+            if i + 1 == part.left.len() && part.end != 0 {
+                neighbors = &neighbors[..part.end];
+            }
+            if i == 0 {
+                neighbors = &neighbors[part.skip..];
+            }
+            for (n, &z) in neighbors.iter().enumerate() {
                 if n != 0 && n % 1024 == 0 {
                     self.timer.check()?;
                 }
@@ -317,7 +390,11 @@ impl Probe<'_> {
                 {
                     continue;
                 }
-                if out.len() == budget {
+                // Only filtered passes with more potential pairs than free
+                // slots need tickets. The counter never publishes row data.
+                if out.len() == budget
+                    || shared.is_some_and(|used| used.fetch_add(1, Ordering::Relaxed) >= budget)
+                {
                     return Ok(None);
                 }
                 out.push(plan.output.map(|j| row[j]));
@@ -328,19 +405,33 @@ impl Probe<'_> {
 
     fn execute(
         &self,
-        left: &[[i32; 2]],
+        left: &[Pair],
         workers: usize,
-        budget: usize,
-    ) -> Result<Option<Output>, EvalError> {
+        rows: &mut Candidates,
+    ) -> Result<bool, EvalError> {
+        let budget = MAX_OUTPUT - rows.len;
         if workers == 1 {
-            return self.scan(left, budget);
+            let Some(out) = self.scan(Part::full(left), budget, None)? else {
+                return Ok(false);
+            };
+            rows.push(out);
+            return Ok(true);
         }
+        let schedule = self.schedule(left, workers)?;
+        let may_overflow = schedule.pairs > budget as u64;
+        if may_overflow && self.shape.filter.is_empty() && self.shape.membership.is_none() {
+            return Ok(false);
+        }
+        let used = AtomicUsize::new(0);
+        let shared = may_overflow.then_some(&used);
+        rows.slots += schedule.slots;
+        rows.peak = rows.peak.max(schedule.slots.div_ceil(workers as u64));
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             let mut error = None;
-            for chunk in left.chunks(left.len().div_ceil(workers)) {
+            for part in schedule.parts {
                 match thread::Builder::new()
-                    .spawn_scoped(scope, move || self.scan(chunk, budget / workers))
+                    .spawn_scoped(scope, move || self.scan(part, budget, shared))
                 {
                     Ok(handle) => handles.push(handle),
                     Err(e) => {
@@ -349,16 +440,11 @@ impl Probe<'_> {
                     }
                 }
             }
-            // Always join every worker. Merge by chunk, never by completion order.
-            let mut merged = Some(Vec::new());
+            let mut complete = true;
             for handle in handles {
                 match handle.join() {
-                    Ok(Ok(Some(rows))) => {
-                        if let Some(out) = &mut merged {
-                            out.extend(rows)
-                        }
-                    }
-                    Ok(Ok(None)) => merged = None,
+                    Ok(Ok(Some(chunk))) => rows.push(chunk),
+                    Ok(Ok(None)) => complete = false,
                     Ok(Err(e)) => error = Some(e),
                     Err(_) => error = Some(EvalError::JoinWorker("worker panicked".into())),
                 }
@@ -366,7 +452,7 @@ impl Probe<'_> {
             if let Some(e) = error {
                 Err(e)
             } else {
-                Ok(merged)
+                Ok(complete)
             }
         })
     }
@@ -428,7 +514,7 @@ impl Engine {
             }
             inputs.push(rel);
         }
-        let mut rows = Vec::new();
+        let mut rows = Candidates::default();
         let mut peak = 1;
         let mut sparse = 0;
         // A full evaluation has one pass. Delta passes select one recent
@@ -437,23 +523,26 @@ impl Engine {
             if recent && inputs[step].recent_indices().is_empty() {
                 continue;
             }
-            let read = |idx: usize| snapshot(inputs[idx], recent && step == idx, self.timer);
             let mut temp_left = None;
-            let left = if round.static_side == Some(0) && !(recent && step == 0) {
+            let static_left = round.static_side == Some(0) && !(recent && step == 0);
+            let buffer = if static_left {
                 &mut round.left
             } else {
                 &mut temp_left
             };
-            let left = if let Some(rows) = left {
-                self.joins.stats.snapshot_reuses += 1;
-                rows
-            } else {
-                let Some(rows) = read(0)? else {
-                    return Ok(false);
-                };
-                left.insert(rows)
+            let Some(left) = snapshot(
+                inputs[0],
+                recent && step == 0,
+                self.timer,
+                buffer,
+                &mut self.joins.stats,
+            )?
+            else {
+                return Ok(false);
             };
-
+            if static_left && std::mem::replace(&mut round.seen_left, true) {
+                self.joins.stats.snapshot_reuses += 1;
+            }
             let mut temp_right = None;
             let slot = if round.static_side == Some(1) && !(recent && step == 1) {
                 &mut round.right
@@ -464,23 +553,39 @@ impl Engine {
                 self.joins.stats.adjacency_reuses += 1;
                 index
             } else {
-                let Some(right) = read(1)? else {
+                let mut buffer = None;
+                let Some(right) = snapshot(
+                    inputs[1],
+                    recent && step == 1,
+                    self.timer,
+                    &mut buffer,
+                    &mut self.joins.stats,
+                )?
+                else {
                     return Ok(false);
                 };
-                let index = Adjacency::new(&right, plan.right_key, self.timer)?;
+                let index = Adjacency::new(right, plan.right_key, self.timer)?;
                 self.joins.stats.adjacency_builds += 1;
                 sparse += usize::from(matches!(index.keys, Keys::Sparse(_)));
                 slot.insert(index)
             };
             let membership = if inputs.len() == 3 {
-                let Some(pairs) = read(2)? else {
+                let mut buffer = None;
+                let Some(pairs) = snapshot(
+                    inputs[2],
+                    recent && step == 2,
+                    self.timer,
+                    &mut buffer,
+                    &mut self.joins.stats,
+                )?
+                else {
                     return Ok(false);
                 };
                 let mut set = FxHashSet::default();
                 set.reserve(pairs.len());
                 for block in pairs.chunks(1024) {
                     self.timer.check()?;
-                    set.extend(block.iter().copied());
+                    set.extend(block.iter().map(|p| p.map(|v| v as i32)));
                 }
                 set
             } else {
@@ -497,12 +602,11 @@ impl Engine {
                 .workers
                 .min((left.len() / ROWS_PER_WORKER).max(1));
             peak = peak.max(workers);
-            let Some(output) = probe.execute(left, workers, MAX_OUTPUT - rows.len())? else {
+            if !probe.execute(left, workers, &mut rows)? {
                 self.timer.check()?;
                 self.joins.stats.capacity_fallbacks += 1;
                 return Ok(false);
-            };
-            rows.extend(output);
+            }
         }
         self.timer.check()?;
         let stats = &mut self.joins.stats;
@@ -510,6 +614,12 @@ impl Engine {
         stats.parallel_evaluations += usize::from(peak > 1);
         stats.peak_workers = stats.peak_workers.max(peak);
         stats.sparse_indices += sparse;
+        stats.parallel_slots = stats.parallel_slots.saturating_add(rows.slots);
+        stats.peak_partition_slots = stats.peak_partition_slots.max(rows.peak);
+        let rows = rows
+            .first
+            .into_iter()
+            .chain(rows.rest.into_iter().flatten());
         let dest = self
             .relations
             .get_mut(&head.relation)

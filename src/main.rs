@@ -77,6 +77,10 @@ impl Options {
                 joins.snapshot_reuses,
                 joins.restored_indices
             );
+            eprintln!(
+                "  packed_views={} parallel_slots={} peak_partition_slots={}",
+                joins.packed_views, joins.parallel_slots, joins.peak_partition_slots
+            );
             for layer in &profile.strata {
                 eprintln!(
                     "  stratum={} path={:?} elapsed_ns={} failed={}",

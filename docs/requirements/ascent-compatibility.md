@@ -29,7 +29,7 @@
 
 百分位采用上游的零起始下标 `floor(n * p / 100)`。输入限制为 `0 <= p < 100`，主动拒绝可能越界的上端点。通过选择算法取秩，每组额外保存线性数量的引用。整数平均数能整除时保留 I64，否则输出 F64。Ascent 的 mean 统一输出 f64。解释器 count 的中间值为 I64，Ascent 返回 usize。解释器空集 sum 不生成结果，Ascent 数值求和返回零。这些差异适用于默认 Legacy 模式。可选模式见 F05-01。
 
-## F05 至 F09 执行证据
+## F05 至 F11 执行证据
 
 详见[第二轮优化决策](runtime-design.md)。F05 专项执行 runtime、optimization、cli 三套测试。F07 对照[第三轮设计](optimization.md)核对新行为和性能门禁。F08 复核增量依赖、递归连接和测量环境。F06-02 需额外核验 QEMU 执行器及两份 ARM64 日志，主机 CLI 测试无法单独证明交叉运行成功。
 
@@ -48,6 +48,7 @@
 | F07-02 | 按需索引 | 已验证 | projection_then_inner_probe_survives_retraction | 投影升为连接输入时建立必要索引，重建后输出正确 |
 | F07-03 | 性能波动门禁 | 已验证 | test_unstable_distribution | Python 门禁自测验证稳定、同核争用和拒绝路径，实际测量需单独执行 |
 | F07-04 | 差量范围 | 已验证 | recursive_join_and_repeated_input_deltas_match_generic | 同一关系多次作为输入时逐个处理差量位置，整层写集覆盖互递归 |
+| F07-05 | 性能报告写入 | 已验证 | test_atomic_performance_reports | 打开中的旧报告、成功切换、模拟替换失败和临时文件清理 |
 | F08-01 | 增量依赖索引 | 已验证 | sparse_schedule_reuses_dependencies_and_revisits_shared_writers | 首次增量建立，后续复用，覆盖多写入者与程序更新 |
 | F08-02 | 递归只读输入 | 已验证 | recursive_static_side_reuse_is_scoped_to_one_layer | 逐轮计数，两种方向与通用解释器对照，独立核验机器码优先 |
 | F08-03 | 按需最近列索引 | 已验证 | capacity_fallback_restores_recent_column_before_generic_probe | 超出候选上限后核对回退次数与结果，另测清空后查询 |
@@ -58,6 +59,12 @@
 | F09-02 | 双架构交付 | 已验证 | test_complete_archives_and_checksums | 另需 F09 实包运行及 SHA256SUMS 校验 |
 | F09-03 | 创建版本 | 部分 | test_tag_creates_verified_prerelease | 模拟 GitHub CLI，正式写入只在实际发版时验收 |
 | F09-04 | 重入及补传 | 部分 | test_existing_release_only_fills_missing_assets | 模拟重复事件、部分上传、冲突及不可修改的版本 |
+| F10-01 | 倾斜连接 | 已验证 | hot_key_uses_the_whole_join_budget | 131072 个匹配只涉及前 1024 行，四线程无回退 |
+| F10-02 | 统一候选限额 | 已验证 | filtered_join_shares_the_exact_candidate_limit | 三线程非整除边界及超限回退 |
+| F10-03 | 行内切分 | 已验证 | several_workers_can_split_one_neighbor_list_in_order | 一个键 16385 个邻居，三个分界均落在该行内部 |
+| F10-04 | 只读整数视图 | 已验证 | packed_views_preserve_signed_membership_and_retractions | 区分全量与最近行，含负值与成员表更新 |
+| F10-05 | 执行分派 | 已验证 | parallel_fallback_after_jit_declines_matches_native_output | 原生层数、实际并行及匹配行逐项核对 |
+| F11-01 | 独立测试工程 | 已验证 | test_fuzz_lock_tracks_interpreter | 另以锁定的离线 Cargo 检查两个测试入口 |
 
 ## F05 候选需求与升级条件
 

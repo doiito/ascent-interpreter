@@ -131,7 +131,10 @@ fn worker_options_and_phase_timings() {
         "",
     );
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("compact_joins=0"));
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostics.contains("compact_joins=0"));
+    assert!(diagnostics.contains("packed_views=0 parallel_slots=0 peak_partition_slots=0"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("parallel_slots"));
     #[cfg(all(
         feature = "jit-asm",
         any(target_arch = "x86_64", target_arch = "aarch64")

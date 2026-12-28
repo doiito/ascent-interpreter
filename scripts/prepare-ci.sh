@@ -37,3 +37,6 @@ fi
 rustup toolchain install "$toolchain" "${rust[@]}"
 rustc +"$toolchain" -vV
 cargo +"$toolchain" fetch --locked
+if [[ $mode == native ]]; then
+    cargo +"$toolchain" fetch --locked --manifest-path fuzz/Cargo.toml
+fi

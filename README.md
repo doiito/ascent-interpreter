@@ -4,7 +4,7 @@ Parse and evaluate [Ascent](https://github.com/s-arash/ascent) Datalog rules at 
 
 [doiito/ascent-interpreter](https://github.com/doiito/ascent-interpreter) is maintained independently from its origin, [pterror/ascent-interpreter](https://github.com/pterror/ascent-interpreter). This repository owns its roadmap, tests and releases. The shared history and licensing remain intact. The reference for language comparisons is [Ascent 0.8.1](https://docs.rs/ascent/0.8.1/ascent/).
 
-**Release status.** This is a development candidate. The latest local run passed 450 full-feature and 312 interpreter-only integration tests on native x86-64 and on ARM64 under QEMU, plus 165 x86-64 sanitizer tests with leak detection enabled. In the latest paired comparison, incremental evaluation of 64 independent rules fell from 3.69 to 0.87 µs. All eight controlled medians met the regression budget, but the previous build exceeded the variability limit on this shared host. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware. See the [recorded measurements](docs/requirements/history.md) before deploying.
+**Release status.** This is a development candidate. Native x86-64 and ARM64 under QEMU each passed 455 full-feature and 316 interpreter-only integration tests. The x86-64 sanitizer run passed 170 tests with leak detection enabled. On the shared host all eight controlled medians met the regression budget. The candidate's ten variability measurements ranged from 0.5% to 1.6%, but the previous build reached 10.4% on one workload and the paired stability check failed. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware. See the [recorded measurements](docs/requirements/history.md) before deploying.
 
 The [documentation overview](docs/index.md) links the [CLI guide](docs/guide/getting-started.md), [Rust embedding guide](docs/guide/embedding.md) and [execution architecture](docs/reference/architecture.md).
 
@@ -48,7 +48,7 @@ path(x, z) <-- path(x, y), edge(y, z);
 
 - **Linux x86-64 and AArch64 JIT.** Shared validation and caching, architecture-specific machine code with dynasmrt 5.1.0, sorted intersections, indexed joins and fully bound anti-joins up to eight columns. AArch64 batches output before committing a round. x86-64 retains native projections and AVX2 paths. Invalid integer divisions and shifts skip the affected result. Short-circuiting is preserved.
 - **Lower cold-start costs.** x86-64 selects one executable entry per accepted stratum. Scans skip unused indices and later probes build the indices they need. Both emitters use the entire stratum's write set to identify recursive inputs, including mutually recursive heads.
-- **Compact and parallel joins.** Eligible interpreted joins over binary i32 relations use contiguous neighbor lists. Optional workers scan disjoint input ranges and preserve the serial result order. The default is one worker.
+- **Compact and parallel joins.** Eligible interpreted joins over binary i32 relations use contiguous neighbor lists. Workers divide the estimated probe work and can share a single high-degree key while preserving serial result order. Full packed inputs are borrowed directly. The default is one worker.
 - **Predictable fallback.** Unsupported strata run in the interpreter. Use `--jit-stats`, REPL `:jit` or `Engine::jit_stats()` to see the most recent execution, cache hits and rejection reasons. The executed count includes cache hits. Input facts do not inflate rejection counts.
 - **Bounded code reuse.** Independent engines can share a compiler. The default ceiling is 256 cache entries. Once full, it serves existing entries and declines new ones. The x86-64 backend now embeds the tuple set descriptor directly in each relation, eliminating a per-build allocation leak. This cache limit controls entry count only. Tuple storage, indices, compiler metadata and transient results still require a host memory budget.
 - **Sparse updates.** The first incremental batch builds a reverse dependency index. Later batches visit affected layers in dependency order. Additions from sibling producers reach all readers. Rebuilding one branch preserves staged inputs in independent branches.
@@ -61,6 +61,10 @@ path(x, z) <-- path(x, y), edge(y, z);
 - **Execution controls.** Configure the iteration limit per stratum and an optional elapsed-time limit per run. The timer is cooperative. Large joins, compilation and host callbacks can run past the deadline. Discard partial results on failure and reconstruct from input facts.
 
 The interpreter also supports stratified negation, disjunction, generators, lattices with `Dual`, registered custom types and optional Serde integration. See the [compatibility matrix](docs/requirements/ascent-compatibility.md) for exact coverage, aggregate type differences and deferred work. Cross-stratum parallelism, arbitrary Rust expressions, arbitrary host macros and external BYODS storage are outside the current contract.
+
+### Skewed join measurements
+
+In a synthetic case, the first 1,024 of 4,096 left rows produced all 131,072 candidate pairs. The previous four-worker configuration fell back in all 20 runs. The current one completed all 20 without fallback. Median evaluation time fell from 17.185 to 1.192 ms. On the uniform workload the four-worker median moved from 2.222 to 2.107 ms. The skewed single-worker median rose by 1.4%. These shared-host results describe the tested workloads. See the [method and samples](docs/requirements/history.md#倾斜与均匀负载) for the full comparison.
 
 ### Earlier paired measurements
 
@@ -142,11 +146,13 @@ target/release/ascent-interpreter --profile --join-workers 4 examples/paths.dl
 target/release/ascent-interpreter --profile --no-compact-joins examples/paths.dl
 ```
 
-Use `engine.set_join_workers(4).unwrap()` to request up to four workers or `engine.set_compact_joins(false)` to compare against generic evaluation. The range is 1 to 32. Small joins stay serial, including this example. Each additional partition needs 1,024 left rows. Inspect `engine.join_stats()` for the peak worker count and capacity fallbacks. Concurrent engines each have their own limit.
+Use `engine.set_join_workers(4).unwrap()` to request up to four workers or `engine.set_compact_joins(false)` to compare against generic evaluation. The range is 1 to 32. Small joins stay serial, including this example. The worker limit grows by one for each 1,024 left rows. Inspect `engine.join_stats()` for the actual worker count, packed views and capacity fallbacks. Concurrent engines each have their own limit.
 
-On `examples/paths.dl`, the compact interpreter reports `adjacency_builds=1 adjacency_reuses=2` and returns six reachable pairs. With the JIT enabled, two strata run native code. For a long-lived engine, enable profiling and inspect `execution_profile().unwrap().reused_dependencies` after incremental evaluation.
+On `examples/paths.dl`, the default interpreter reports `packed_views=2` and `adjacency_builds=1 adjacency_reuses=2` and returns six reachable pairs. With the JIT enabled, two strata run native code. For a long-lived engine, enable profiling and inspect `execution_profile().unwrap().reused_dependencies` after incremental evaluation.
 
-A recursive layer can keep one full read-only left snapshot or right adjacency index. It discards that data when the layer returns. See the [incremental design](docs/requirements/incremental-optimization.md) for lifetime and invalidation rules. Sparse keys use a map of group numbers. Each input is limited to 1,048,576 rows on this path. A shared allowance of 262,144 candidate rows is divided across partitions. Exceeding a limit discards the candidates and reruns the rule through the generic path. Size the host for the original relations, snapshots, temporary merges, fallback and results.
+A recursive layer can keep one full read-only left snapshot or right adjacency index. It discards that data when the layer returns. See the [incremental design](docs/requirements/incremental-optimization.md) for lifetime and invalidation rules. Sparse keys use a map of group numbers. Each input is limited to 1,048,576 rows on this path. All partitions and delta passes of a rule evaluation share a limit of 262,144 candidates after filtering and before deduplication. A hot key can use the remaining budget. Exceeding the limit discards all pending candidates and reruns the rule through the generic path.
+
+`--profile` reports `packed_views` for direct reads of full packed inputs. A probe slot covers one neighbor or one left row with no matching neighbors. `parallel_slots` counts the total work assigned in completed parallel passes, and `peak_partition_slots` reports the largest single assignment. These are work counts. Measure elapsed time separately, especially when filters remove most pairs.
 
 Use `--profile --jit-stats` to see the number of new executable buffers and three timing totals. Preparation covers validation, cache lookup, lock waits and compilation. Setup includes the first indices and runtime context. Execution includes callbacks and later index maintenance. The Rust equivalents are `engine.jit_stats().emitted_buffers` and `engine.jit_stats().timings`.
 
@@ -166,7 +172,7 @@ Enter statements ending in `;`. Run `:help` to list all commands.
 
 Run [Release](https://github.com/doiito/ascent-interpreter/actions/workflows/release.yml) manually on the intended branch to test CI and download the `release-assets` artifact without publishing. For a local rehearsal with the cross compiler and QEMU configured, run `scripts/check.sh feature F09`.
 
-1. Update the package version in `Cargo.toml`, refresh `Cargo.lock`, finalize the changelog and commit the reviewed changes.
+1. Update the package version in `Cargo.toml`, refresh `Cargo.lock` and `fuzz/Cargo.lock`, finalize the changelog and commit the reviewed changes.
 2. After the rehearsal passes, push an annotated tag named `v` followed by the exact package version. The workflow runs CI again and creates a GitHub Release with both archives and `SHA256SUMS`. A version such as `v1.2.3-rc.1` is marked as a prerelease.
 3. If you publish a mutable release through GitHub first, the workflow can add missing files. It never replaces existing assets. Prefer the tag path for immutable releases.
 
@@ -185,9 +191,12 @@ scripts/check.sh feature F04
 scripts/check.sh feature F05
 scripts/check.sh feature F07
 scripts/check.sh feature F08
+scripts/check.sh feature F10
 scripts/check.sh verified
 scripts/check.sh perf
 ```
+
+The parser test harnesses have their own lockfile. Run `cargo fetch --locked --manifest-path fuzz/Cargo.toml` once, then `scripts/check.sh feature F11` to verify the local dependency and compile-check both entry points offline.
 
 For musl cross-checks, install the `aarch64-unknown-linux-musl` Rust target and set `ASCENT_ARM64_PREFIX` to the GCC 14.2.0 tool prefix ending in `aarch64-linux-musl`. The ARM64 functional gate runs both the JIT and interpreter suites under QEMU on an x86-64 host. It requires an emulator. Use `scripts/check-arm64-cross.sh` with no runner for compilation and linting only.
 
@@ -198,16 +207,17 @@ scripts/check.sh feature F06
 
 Use `scripts/check.sh perf --scan-cores` for an eight-second observation of all available physical cores and their hardware threads. It saves a report and returns a nonzero status when no core qualifies. It never launches a benchmark.
 
-For phase and join measurements, run these benchmarks separately on an idle native host. The first emits paired cold and warm samples. In the second, worker count zero denotes the generic path. Supply a trusted earlier Criterion executable for a paired comparison, and select an available logical CPU.
+For phase and join measurements, run these benchmarks separately on an idle native host. The first emits paired cold and warm samples. In both join experiments, worker count zero denotes the generic path. The `--skew` case puts every match in the first quarter of the left input and reports completed workers and capacity fallbacks. Supply a trusted earlier Criterion executable for a paired comparison, and select an available logical CPU.
 
 ```bash
 source scripts/env.sh
 cargo bench --locked --offline --profile release --all-features --bench stages
 cargo bench --locked --offline --profile release --all-features --bench joins
+cargo bench --locked --offline --profile release --all-features --bench joins -- --skew
 scripts/check.sh perf --reference-binary "$PRIOR_BENCH" --cpu "$ASCENT_PERF_CPU" --require-stable
 ```
 
-The performance gate covers transitive closure and triangle detection in interpreted, cold JIT, shared JIT and Ascent macro modes. Two more cases measure repeated full and incremental evaluation of a 64-rule program. Hot JIT must beat interpretation on both graph workloads. A reviewed, same-machine baseline adds a 15% regression budget. For a release baseline, add `--require-quiet` to check the selected core and its hardware threads for competing load before measurement. The production gate requires this check and verifies that both reports use the same pinned CPU and sampling settings, with relative median absolute deviation at most 10% on every workload. Raw samples are retained under `target/measurements`. See the [optimization design](docs/requirements/optimization.md) for limits and methodology. Emulation only supplies functional evidence. Release approval requires native testing on both architectures, leak diagnostics and a reviewed baseline. See the [runtime design](docs/requirements/runtime-design.md), [measurements and limits](docs/requirements/history.md), [release checks](docs/requirements/release.md), [requirements](docs/requirements/requirements.md), [the dual-architecture design](proposal/双架构JIT优化方案.md) and the [changelog](CHANGELOG.md).
+The performance gate covers transitive closure and triangle detection in interpreted, cold JIT, shared JIT and Ascent macro modes. Two more cases measure repeated full and incremental evaluation of a 64-rule program. Hot JIT must beat interpretation on both graph workloads. A reviewed, same-machine baseline adds a 15% regression budget. For a release baseline, add `--require-quiet` to check the selected core and its hardware threads for competing load before measurement. The production gate requires this check and verifies that both reports use the same pinned CPU and sampling settings, with relative median absolute deviation at most 10% on every workload. Raw samples are retained under `target/measurements`. See the [optimization design](docs/requirements/optimization.md) for limits and methodology. Emulation only supplies functional evidence. Production approval requires native testing on both architectures, leak diagnostics and a reviewed baseline. See the [runtime design](docs/requirements/runtime-design.md), [measurements and limits](docs/requirements/history.md), [release checks](docs/requirements/release.md), [requirements](docs/requirements/requirements.md), [the dual-architecture design](proposal/双架构JIT优化方案.md) and the [changelog](CHANGELOG.md).
 
 ## License
 

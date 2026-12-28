@@ -9,6 +9,7 @@ import resource
 import statistics
 import subprocess
 import time
+import tempfile
 
 CASES = {"transitive_closure": 100, "triangle_detection": 20}
 MODES = ("interp_run_only", "jit_run_only", "jit_hot", "ascent_macro")
@@ -20,6 +21,14 @@ MAX_RELATIVE_MAD = 0.10
 MAX_CORE_BUSY = 0.10
 STABLE_TIMING = {"samples": SAMPLES, "warm_up_seconds": 2, "measurement_seconds": 5}
 QUICK_TIMING = {"samples": SAMPLES, "warm_up_seconds": 1, "measurement_seconds": 2}
+
+
+def write_report(path, report):
+    """Replace a complete JSON document without truncating a reader's file."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        pending = Path(directory) / "report.tmp"
+        pending.write_text(json.dumps(report, indent=2) + "\n")
+        pending.replace(path)
 
 
 def cpu_model():
@@ -109,7 +118,7 @@ def scan_cores():
     folder = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "measurements" / str(time.time_ns())
     folder.mkdir(parents=True)
     output = folder / "cores.json"
-    output.write_text(json.dumps(result, indent=2) + "\n")
+    write_report(output, result)
     print(f"Core scan in {output}")
     print(f"Eligible logical CPUs: {eligible}")
     return bool(eligible)
@@ -118,7 +127,7 @@ def scan_cores():
 def check_host(cpu, root):
     threads = core_threads(cpu)
     samples = sample_load(threads)
-    (root / "preflight.json").write_text(json.dumps(samples, indent=2) + "\n")
+    write_report(root / "preflight.json", samples)
     print(f"Core busy fractions: {samples}", flush=True)
     check_quiet(samples)
     if threads != core_threads(cpu) or cpu not in os.sched_getaffinity(0):
@@ -247,7 +256,7 @@ def measure(reference=None, cpu=None, timing=QUICK_TIMING, quiet=False):
             report["spread"][path] = distribution(json.loads(raw.read_text()))
             samples = report["median_ns"].setdefault(f"{case}/{size}", {})
             samples[mode] = json.loads(estimates.read_text())["median"]["point_estimate"]
-            (root / f"{name}.json").write_text(json.dumps(report, indent=2) + "\n")
+            write_report(root / f"{name}.json", report)
     return reports["candidate"], reports.get("reference")
 
 
@@ -293,6 +302,6 @@ if __name__ == "__main__":
             check_stability(current, baseline)
     except ValueError:
         failed = args.output.with_name(f"{args.output.stem}-failed-{time.time_ns()}.json")
-        failed.write_text(json.dumps(current, indent=2) + "\n")
+        write_report(failed, current)
         raise
-    args.output.write_text(json.dumps(current, indent=2) + "\n")
+    write_report(args.output, current)
