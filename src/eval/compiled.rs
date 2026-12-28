@@ -67,7 +67,7 @@ pub(crate) enum CExpr {
 }
 
 /// Pre-compiled binary operator.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CBinOp {
     Add,
     Sub,
@@ -90,7 +90,7 @@ pub(crate) enum CBinOp {
 }
 
 /// Pre-compiled unary operator.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CUnOp {
     Neg,
     Not,
@@ -154,6 +154,8 @@ pub(crate) enum CAggArg {
 pub(crate) struct CAggregation {
     pub result_vars: Vec<VarId>,
     pub aggregator_name: String,
+    pub percentile: Option<f64>,
+    pub independent_columns: bool,
     pub bound_vars: Vec<VarId>,
     pub relation: String,
     pub args: Vec<CAggArg>,
@@ -185,12 +187,12 @@ pub(crate) struct CRule {
 // ─── Compilation ────────────────────────────────────────────────────
 
 /// Compile an IR rule into the evaluation-friendly representation.
-pub(crate) fn compile_rule(rule: &Rule, interner: &VarInterner) -> CRule {
+pub(crate) fn compile_rule(rule: &Rule, interner: &VarInterner) -> Result<CRule, EvalError> {
     let body: Vec<CBodyItem> = rule
         .body
         .iter()
         .map(|item| compile_body_item(item, interner))
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     let heads: Vec<CHeadClause> = rule
         .heads
@@ -201,16 +203,16 @@ pub(crate) fn compile_rule(rule: &Rule, interner: &VarInterner) -> CRule {
         })
         .collect();
     let body = optimize_body(body, &heads);
-    CRule { heads, body }
+    Ok(CRule { heads, body })
 }
 
-fn compile_body_item(item: &BodyItem, interner: &VarInterner) -> CBodyItem {
-    match item {
+fn compile_body_item(item: &BodyItem, interner: &VarInterner) -> Result<CBodyItem, EvalError> {
+    Ok(match item {
         BodyItem::Clause(c) => CBodyItem::Clause(compile_clause(c, interner)),
         BodyItem::Generator(g) => CBodyItem::Generator(compile_generator(g, interner)),
         BodyItem::Condition(c) => CBodyItem::Condition(compile_condition(c, interner)),
-        BodyItem::Aggregation(a) => CBodyItem::Aggregation(compile_aggregation(a, interner)),
-    }
+        BodyItem::Aggregation(a) => CBodyItem::Aggregation(compile_aggregation(a, interner)?),
+    })
 }
 
 fn compile_clause(clause: &Clause, interner: &VarInterner) -> CClause {
@@ -261,10 +263,61 @@ fn compile_generator(generator: &Generator, interner: &VarInterner) -> CGenerato
     }
 }
 
-fn compile_aggregation(agg: &Aggregation, interner: &VarInterner) -> CAggregation {
-    CAggregation {
+fn compile_aggregation(
+    agg: &Aggregation,
+    interner: &VarInterner,
+) -> Result<CAggregation, EvalError> {
+    let name = resolve_aggregator_name(&agg.aggregator);
+    let percentile = match name.as_str() {
+        "percentile" => {
+            let invalid = || {
+                EvalError::InvalidAggregator(
+                    "expected (percentile(p))(x) with one bound column and a literal 0 <= p < 100"
+                        .into(),
+                )
+            };
+            let IrExpr::Call(_, args) = &agg.aggregator else {
+                return Err(invalid());
+            };
+            let p = match args.as_slice() {
+                [IrExpr::Lit(IrLit::Float(p))] => *p,
+                [IrExpr::Lit(IrLit::Int(p, _))] => *p as f64,
+                _ => return Err(invalid()),
+            };
+            if !(0.0..100.0).contains(&p)
+                || agg.result_vars.len() != 1
+                || agg.bound_vars.len() != 1
+                || !agg
+                    .args
+                    .iter()
+                    .any(|a| matches!(a, IrExpr::Var(v) if v == &agg.bound_vars[0]))
+            {
+                return Err(invalid());
+            }
+            Some(p)
+        }
+        "sum" | "count" | "min" | "max" | "mean" | "not" => {
+            if matches!(agg.aggregator, IrExpr::Call(..)) {
+                return Err(EvalError::InvalidAggregator(format!(
+                    "{name} takes no parameters"
+                )));
+            }
+            None
+        }
+        _ => return Err(EvalError::UnknownAggregator(name)),
+    };
+    // Repeated variables impose equality constraints. The generic matcher
+    // checks them while binding each row, the flat projection cannot.
+    let mut seen = FxHashSet::default();
+    let independent_columns = agg
+        .args
+        .iter()
+        .all(|arg| matches!(arg, IrExpr::Var(name) if seen.insert(name)));
+    Ok(CAggregation {
+        independent_columns,
         result_vars: agg.result_vars.iter().map(|v| interner.intern(v)).collect(),
-        aggregator_name: resolve_aggregator_name(&agg.aggregator),
+        aggregator_name: name,
+        percentile,
         bound_vars: agg.bound_vars.iter().map(|v| interner.intern(v)).collect(),
         relation: agg.relation.clone(),
         args: agg
@@ -272,7 +325,7 @@ fn compile_aggregation(agg: &Aggregation, interner: &VarInterner) -> CAggregatio
             .iter()
             .map(|a| compile_agg_arg(a, interner))
             .collect(),
-    }
+    })
 }
 
 fn compile_agg_arg(expr: &IrExpr, interner: &VarInterner) -> CAggArg {
@@ -286,7 +339,7 @@ fn compile_agg_arg(expr: &IrExpr, interner: &VarInterner) -> CAggArg {
 // ─── Body optimization ──────────────────────────────────────────────
 
 /// Check if all variable references in a CExpr are in the defined set.
-fn cexpr_vars_defined(expr: &CExpr, defined: &FxHashSet<VarId>) -> bool {
+pub(crate) fn cexpr_vars_defined(expr: &CExpr, defined: &FxHashSet<VarId>) -> bool {
     match expr {
         CExpr::Literal(_) => true,
         CExpr::Var(id) | CExpr::DerefVar(id) => defined.contains(id),
@@ -793,18 +846,23 @@ fn ir_unop_to_cunop(op: IrUnOp) -> CUnOp {
 fn resolve_aggregator_name(expr: &IrExpr) -> String {
     match expr {
         IrExpr::Var(name) => name.clone(),
-        IrExpr::Call(name, _) => name.clone(),
+        IrExpr::Call(name, _) => name
+            .strip_prefix("ascent::aggregators::")
+            .unwrap_or(name)
+            .to_owned(),
         IrExpr::Raw(raw) => {
-            // Try to extract path from raw expression
-            if let Ok(syn::Expr::Path(p)) = syn::parse_str::<syn::Expr>(raw) {
-                p.path
-                    .segments
-                    .last()
-                    .map(|s| s.ident.to_string())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            }
+            let Ok(path) = syn::parse_str::<syn::Path>(raw) else {
+                return raw.clone();
+            };
+            let name = path
+                .segments
+                .iter()
+                .map(|part| part.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            name.strip_prefix("ascent::aggregators::")
+                .unwrap_or(&name)
+                .to_owned()
         }
         _ => String::new(),
     }

@@ -8,7 +8,7 @@ Add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ascent-interpreter = { git = "https://github.com/pterror/ascent-interpreter" }
+ascent-interpreter = { git = "https://github.com/doiito/ascent-interpreter" }
 syn = "2"
 ```
 
@@ -59,6 +59,7 @@ fn main() {
 
     // 5. Run to fixpoint (semi-naive evaluation)
     engine.run().unwrap();
+    engine.materialize();
 
     // 6. Query results
     let path = engine.relation("path").unwrap();
@@ -238,10 +239,10 @@ points(Point(3, 4));
 
 ## 6. JIT Compilation
 
-The JIT compiler generates native x86-64 machine code for eligible stratum functions, providing significant speedups for compute-heavy programs.
+The JIT compiler generates x86-64 or AArch64 machine code for eligible strata.
 
 ::: warning Platform support
-The JIT backend is gated at compile time to `target_arch = "x86_64"`. On other architectures (e.g., Apple Silicon / aarch64), the `jit-asm` feature compiles but JIT code is excluded — `enable_jit()` is not available and all rules run through the interpreter. No code changes are needed.
+On x86-64 and AArch64, call `enable_jit()` before `run()` and inspect `jit_stats()` for compiled strata and fallback reasons. On other targets, the interpreter is available without the JIT API.
 :::
 
 ### Feature flags
@@ -269,8 +270,9 @@ let mut engine = Engine::new(program);
 engine.enable_jit()?;
 
 // Insert facts and run as normal
-engine.insert("edge", vec![Value::I32(1), Value::I32(2)]);
-engine.run();
+engine.insert("edge", vec![Value::I32(1), Value::I32(2)])?;
+engine.run()?;
+engine.materialize();
 ```
 
 Rules that the JIT cannot compile fall back to the interpreter automatically. No code changes are needed beyond calling `enable_jit()`.
@@ -282,7 +284,7 @@ If you create multiple engines for the same program (e.g., for different dataset
 ```rust
 let mut engine1 = Engine::new(program.clone());
 engine1.enable_jit()?;
-engine1.run();
+engine1.run()?;
 
 // Extract the shared JIT handle
 let jit_handle = engine1.share_jit_compiler().unwrap();
@@ -290,9 +292,14 @@ let jit_handle = engine1.share_jit_compiler().unwrap();
 // Inject into a second engine — no recompilation needed
 let mut engine2 = Engine::new(program);
 engine2.set_jit_compiler(jit_handle);
-engine2.insert("edge", vec![Value::I32(10), Value::I32(20)]);
-engine2.run();
+engine2.insert("edge", vec![Value::I32(10), Value::I32(20)])?;
+engine2.run()?;
+engine2.materialize();
 ```
+
+The default cache holds up to 256 stratum entries. Use `SharedJitCompiler::with_cache_limit(n)` to choose a different bound, then attach it with `set_jit_compiler()`. Once full, the cache still serves hits and new shapes fall back to the interpreter. Capacity counts entries. Tuple data, sorted projections and interned values need separate memory planning.
+
+`jit_stats()` reports the latest run of this engine. `compiled_strata` counts strata that executed generated code, including `cache_hits`. The compiler can be shared across threads. Each worker creates its own engine.
 
 ## 7. Error Handling
 
@@ -322,7 +329,7 @@ match Program::from_ast(ast) {
 
 ### JIT initialization errors
 
-`enable_jit()` returns `Result<(), String>`:
+`enable_jit()` returns `Result<(), EvalError>`.
 
 ```rust
 if let Err(e) = engine.enable_jit() {
@@ -343,11 +350,11 @@ use ascent_interpreter::eval::error::EvalError;
 
 // Err — relation "foo" was never declared
 let result = engine.insert("foo", vec![Value::I32(1)]);
-assert!(matches!(result, Err(EvalError { .. })));
+assert!(matches!(result, Err(EvalError::UnknownRelation(_))));
 
 // Err — edge is arity 2 but we gave 3 values
 let result = engine.insert("edge", vec![Value::I32(1), Value::I32(2), Value::I32(3)]);
-assert!(matches!(result, Err(EvalError { .. })));
+assert!(matches!(result, Err(EvalError::ArityMismatch { .. })));
 ```
 
 ### Iteration limit
@@ -358,4 +365,8 @@ By default, evaluation stops after 10,000 fixpoint iterations (to guard against 
 engine.set_max_iterations(100_000);
 ```
 
-If the limit is hit, a warning is printed to stderr and partial results are returned.
+Exceeding the per-stratum bound returns `EvalError::IterationLimitExceeded`. For a separate elapsed-time budget use `engine.set_timeout(Some(std::time::Duration::from_secs(5)))`. Each full or incremental call starts a fresh timer. Expiration at a checkpoint returns `EvalError::Timeout`. A large join or host callback can exceed the budget. Discard partial results and restore the engine from its input facts after an error.
+
+### Registered sources
+
+Use `SourceRegistry::register("graph::paths", body)` to register declarations and rules, then call `registry.parse("include_source!(graph::paths);")`. Paths are resolved only in that registry. Duplicate names, missing fragments, nested includes and conflicting relation declarations are errors. See the [compatibility matrix](../requirements/ascent-compatibility.md) for the tested subset.

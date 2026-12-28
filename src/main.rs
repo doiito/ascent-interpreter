@@ -14,22 +14,137 @@ use ascent_interpreter::eval::{Engine, Relation};
 use ascent_interpreter::ir::Program;
 use ascent_interpreter::syntax::AscentProgram;
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+const USAGE: &str = "Usage: ascent-interpreter [options] [--] [file]
 
-    match args.first().map(String::as_str) {
-        None => repl(),
-        Some("-h" | "--help") => {
-            println!("Ascent Datalog Interpreter\n");
-            println!("Usage: ascent-interpreter [file]\n");
-            println!("  file    Run an Ascent program from a file");
-            println!("  (none)  Start interactive REPL");
+With no file, start an interactive REPL.
+  --jit                 Enable native compilation for eligible strata
+  --jit-stats           Enable JIT and print execution statistics to stderr
+  --timeout-ms N        Cooperative per-run time limit in milliseconds
+  --max-iterations N    Limit fixpoint iterations per stratum (default 10000)
+  -h, --help            Show this help";
+
+#[derive(Default)]
+struct Options {
+    jit: bool,
+    stats: bool,
+    limit: Option<usize>,
+    timeout: Option<std::time::Duration>,
+}
+
+impl Options {
+    fn run(&self, engine: &mut Engine) -> Result<(), ascent_interpreter::eval::EvalError> {
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if self.jit {
+            engine.enable_jit()?;
         }
-        Some(path) => run_file(path),
+        if let Some(limit) = self.limit {
+            engine.set_max_iterations(limit);
+        }
+        engine.set_timeout(self.timeout);
+        let result = engine.run();
+        engine.materialize();
+        if self.stats {
+            self.report(engine);
+        }
+        result
+    }
+
+    fn report(&self, engine: &Engine) {
+        if !self.jit {
+            eprintln!("JIT disabled. Start with --jit to enable it.");
+            return;
+        }
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let stats = engine.jit_stats();
+            eprintln!(
+                "JIT {} compiled={} cache_hits={} fallback={}",
+                env::consts::ARCH,
+                stats.compiled_strata,
+                stats.cache_hits,
+                stats.fallback_strata.len()
+            );
+            for (index, reason) in stats.fallback_strata {
+                eprintln!("  stratum {index}: {reason}");
+            }
+        }
+        #[cfg(not(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let _ = engine;
     }
 }
 
-fn run_file(path: &str) {
+fn usage_error(message: &str) -> ! {
+    eprintln!("error: {message}\n{USAGE}");
+    std::process::exit(2)
+}
+
+fn main() {
+    let mut args = env::args().skip(1);
+    let mut opts = Options::default();
+    let mut path = None;
+    let mut positional = false;
+    while let Some(arg) = args.next() {
+        if !positional {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    println!("{USAGE}");
+                    return;
+                }
+                "--" => {
+                    positional = true;
+                    continue;
+                }
+                "--jit" | "--jit-stats" => {
+                    opts.jit = true;
+                    opts.stats |= arg == "--jit-stats";
+                    continue;
+                }
+                "--timeout-ms" => {
+                    let Some(ms) = args.next().and_then(|n| n.parse().ok()) else {
+                        usage_error("--timeout-ms requires a nonnegative integer");
+                    };
+                    opts.timeout = Some(std::time::Duration::from_millis(ms));
+                    continue;
+                }
+                "--max-iterations" => {
+                    let Some(limit) = args.next().and_then(|n| n.parse().ok()) else {
+                        usage_error("--max-iterations requires a nonnegative integer");
+                    };
+                    opts.limit = Some(limit);
+                    continue;
+                }
+                flag if flag.starts_with('-') => usage_error(&format!("unknown option {flag}")),
+                _ => {}
+            }
+        }
+        if path.replace(arg).is_some() {
+            usage_error("only one file may be specified");
+        }
+    }
+    if opts.jit
+        && !cfg!(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
+    {
+        usage_error("JIT unavailable in this build or on this architecture");
+    }
+    match path {
+        Some(path) => run_file(&path, &opts),
+        None => repl(&opts),
+    }
+}
+
+fn run_file(path: &str, opts: &Options) {
     let source = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
@@ -38,7 +153,7 @@ fn run_file(path: &str) {
         }
     };
 
-    match eval_source(&source) {
+    match eval_source(&source, opts) {
         Ok(mut engine) => dump_all(&mut engine),
         Err(e) => {
             eprintln!("error: {e}");
@@ -47,12 +162,15 @@ fn run_file(path: &str) {
     }
 }
 
-fn eval_source(source: &str) -> Result<Engine, ascent_interpreter::eval::EvalError> {
+fn eval_source(
+    source: &str,
+    opts: &Options,
+) -> Result<Engine, ascent_interpreter::eval::EvalError> {
     let ast: AscentProgram = syn::parse_str(source)
         .map_err(|e| ascent_interpreter::eval::EvalError::Parse(e.to_string()))?;
     let program = Program::from_ast(ast).map_err(ascent_interpreter::eval::EvalError::Lowering)?;
     let mut engine = Engine::new(program);
-    engine.run()?;
+    opts.run(&mut engine)?;
     Ok(engine)
 }
 
@@ -61,7 +179,7 @@ fn try_parse_program(source: &str) -> Result<Program, String> {
     Program::from_ast(ast)
 }
 
-fn repl() {
+fn repl(opts: &Options) {
     println!("Ascent Datalog Interpreter");
     println!("Type :help for commands, :quit to exit.\n");
 
@@ -111,6 +229,10 @@ fn repl() {
 
             match cmd {
                 ":help" | ":h" => print_help(),
+                ":jit" => match &engine {
+                    Some(eng) => opts.report(eng),
+                    None => eprintln!("(no program)"),
+                },
                 ":quit" | ":exit" => break,
                 ":clear" => {
                     source.clear();
@@ -165,7 +287,7 @@ fn repl() {
                                 Ok(prog) => {
                                     // Destructive: rebuild from scratch
                                     let mut eng = Engine::new(prog);
-                                    if let Err(e) = eng.run() {
+                                    if let Err(e) = opts.run(&mut eng) {
                                         eprintln!("evaluation error: {e}");
                                     }
                                     engine = Some(eng);
@@ -222,7 +344,7 @@ fn repl() {
                                 match try_parse_program(&source) {
                                     Ok(prog) => {
                                         let mut eng = Engine::new(prog);
-                                        if let Err(e) = eng.run() {
+                                        if let Err(e) = opts.run(&mut eng) {
                                             eprintln!("evaluation error: {e}");
                                         }
                                         engine = Some(eng);
@@ -272,11 +394,11 @@ fn repl() {
                 let run_result = match engine.as_mut() {
                     Some(eng) => {
                         eng.update_program(program);
-                        eng.run()
+                        opts.run(eng)
                     }
                     None => {
                         let mut eng = Engine::new(program);
-                        let r = eng.run();
+                        let r = opts.run(&mut eng);
                         engine = Some(eng);
                         r
                     }
@@ -295,6 +417,7 @@ fn repl() {
 fn print_help() {
     eprintln!("Commands:");
     eprintln!("  :help             Show this help");
+    eprintln!("  :jit              Show JIT statistics for the latest run");
     eprintln!("  :relations        List all relations and their sizes");
     eprintln!("  :query <rel>      Show all tuples in a relation");
     eprintln!("  :query rel(1, _)  Filter tuples by pattern (_, int, \"str\", bool)");

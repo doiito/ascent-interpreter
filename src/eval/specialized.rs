@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Arity-specialized relation storage for u32-representable values.
 //!
 //! When all columns of a relation can be represented as `u32` (i32, u32,
@@ -69,11 +70,11 @@ impl InternTable for HashInternTable {
     }
 
     fn fmt_display(&self, id: u32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", &self.to_val.read().unwrap()[id as usize])
+        write!(f, "{}", self.to_val.read().unwrap()[id as usize])
     }
 
     fn fmt_debug(&self, id: u32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", &self.to_val.read().unwrap()[id as usize])
+        write!(f, "{:?}", self.to_val.read().unwrap()[id as usize])
     }
 
     fn cmp_ids(&self, a: u32, b: u32) -> Ordering {
@@ -296,35 +297,35 @@ pub struct PackedStorage {
     /// called before interpreter stratum evaluation and before result access.
     pub(crate) interp_synced_count: usize,
     /// Per-column JIT hash index (full data). Updated incrementally.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) jit_indices: Vec<crate::eval::jit_index::JitHashIndex>,
     /// Per-column JIT hash index (recent data). Rebuilt from scratch each iteration.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) jit_recent_indices: Vec<crate::eval::jit_index::JitHashIndex>,
     /// Number of tuples already indexed into jit_indices (for incremental update).
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) jit_full_indexed_count: usize,
     /// True if this relation is EDB in the current stratum (never written by any rule head).
     ///
     /// When true, `update_jit_indices` builds the full index contiguously ONCE and then
     /// skips all subsequent rebuilds (the relation is stable). The recent index is also
     /// built contiguously each iteration. Set by `eval.rs` before running a stratum.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) jit_is_edb: bool,
     /// True if this relation is a sink in the current stratum (appears only in rule heads,
     /// never in any body clause). When true, `update_jit_indices` skips all index building
     /// since the indices are never probed. Set by `eval.rs` before running a stratum.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) jit_is_sink: bool,
     /// True if `jit_indices` was last built with `jit_is_edb = true` (col-value format).
     /// False if built with `jit_is_edb = false` (tuple-index format) or not yet built.
     /// Used by `eval.rs` to detect stale non-EDB indices that must be rebuilt when
     /// `jit_is_edb` transitions from false to true.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) jit_index_is_edb_fmt: bool,
     /// Native JIT storage projection: total, recent, and empty-new views.
     /// Rebuilt on every `advance_jit()` call.  `None` before the first advance.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) jit_native: Option<crate::eval::jit::storage::JitNativeRelData>,
     /// Authoritative dedup table (inline u32 hash table, also probed by JIT code directly).
     pub(crate) jit_dedup: crate::eval::jit_index::JitDedupTable,
@@ -346,19 +347,19 @@ impl PackedStorage {
             recent_col_indices: (0..arity).map(|_| FxHashMap::default()).collect(),
             source_tags: Vec::new(),
             interp_synced_count: 0,
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_indices: Vec::new(),
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_recent_indices: Vec::new(),
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_full_indexed_count: 0,
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_is_edb: false,
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_is_sink: false,
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_index_is_edb_fmt: false,
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_native: None,
             jit_dedup: crate::eval::jit_index::JitDedupTable::new(arity),
         }
@@ -370,7 +371,7 @@ impl PackedStorage {
     ///   (skipped for sink relations since they are never probed as body clauses).
     /// - `recent`: covers only the recent tuples (gathered from `self.recent` index list).
     /// - `new`:    empty write buffer with initial capacity 64 tuples.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) fn build_native_projection(&self) -> crate::eval::jit::storage::JitNativeRelData {
         use crate::eval::jit::storage::{JitNativeRelData, JitRelData};
 
@@ -441,7 +442,7 @@ impl PackedStorage {
 
     /// Like `build_native_projection` but uses a pre-built (cached) `total` JitRelData
     /// instead of re-sorting and rebuilding JitColIndex. O(n) memcpy for total vs O(n log n).
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) fn build_native_projection_with_total(
         &self,
         total: Box<crate::eval::jit::storage::JitRelData>,
@@ -538,6 +539,10 @@ impl PackedStorage {
 
     /// Look up the index for a packed u32 key in column `col`.
     /// Used by the typed packed JIT helpers.
+    #[cfg(all(
+        feature = "jit-asm",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) fn lookup_packed(&self, col: usize, key: u32, use_recent: bool) -> &[usize] {
         if use_recent {
             self.recent_col_indices[col]
@@ -659,7 +664,7 @@ impl PackedStorage {
     }
 
     /// Check membership by raw packed tuple (u32 slice).
-    /// Used by JIT-generated negation probes via `check_not_packed_N`.
+    /// Used by JIT-generated negation probes via `check_not_packed`.
     pub fn contains_packed_raw(&self, packed: &[u32]) -> bool {
         if self.arity == 0 {
             return self.count > 0;
@@ -721,7 +726,7 @@ impl PackedStorage {
                 self.recent_col_indices[col].entry(p).or_default().push(idx);
             }
         }
-        #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
         self.update_jit_indices();
         had_delta
     }
@@ -734,7 +739,7 @@ impl PackedStorage {
     /// When `update_hash_indices` is false, the `update_jit_indices()` call is skipped.
     /// Use this on the asm native path, which reads `JitColIndex` directly and never
     /// touches `jit_indices` / `jit_recent_indices`.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) fn advance_jit_inner(
         &mut self,
         update_hash_indices: bool,
@@ -810,11 +815,11 @@ impl PackedStorage {
         // jit_native starts as None; the asm native runtime builder initializes it before
         // the first run. After that, this block keeps it fresh on every fixpoint iteration.
         // build_indices=false projections (recent buffers) never build JitColIndex.
-        if rebuild_jit_native && self.jit_native.is_some() {
+        if rebuild_jit_native && let Some(native) = self.jit_native.as_mut() {
             use crate::eval::jit::storage::JitRelData;
             let arity = self.arity;
             // Use the build_indices flag stored in jit_native to preserve lean vs full mode.
-            let build_indices = self.jit_native.as_ref().unwrap().build_indices;
+            let build_indices = native.build_indices;
 
             if self.jit_is_edb {
                 // EDB: total never changes. Always reset recent to empty.
@@ -830,7 +835,6 @@ impl PackedStorage {
                 // drop+alloc cycle. EDB relations have static facts, so self.recent is empty
                 // for all fixpoint iterations after the first — saving 3 allocs + 3 frees
                 // per EDB relation per iteration in the common case.
-                let native = self.jit_native.as_mut().unwrap();
                 if !self.recent.is_empty() || native.recent.len > 0 {
                     native.recent =
                         JitRelData::build_from_packed_no_tupleset(&[], arity, build_indices);
@@ -838,7 +842,6 @@ impl PackedStorage {
                 // `new` was already reset above by the swap.
             } else {
                 // IDB: extend total with only the new delta tuples; rebuild indices.
-                let native = self.jit_native.as_mut().unwrap();
                 let prev_count = native.total_built_count;
                 let curr_count = self.count;
 
@@ -937,7 +940,7 @@ impl PackedStorage {
     /// packed_data_ptr + JitHashIndex — it never reads `jit_native.total/recent`. Rebuilding
     /// JitColIndex inside `jit_native` on every fixpoint step would be O(total_tuples) per call
     /// (O(n³) for TC), wasted work since the non-native asm never uses it.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) fn advance_jit_no_native_rebuild(&mut self) -> bool {
         self.advance_jit_inner(true, false)
     }
@@ -946,7 +949,7 @@ impl PackedStorage {
     ///
     /// The asm native path reads `JitColIndex` directly via `jit_native` and never
     /// consults `jit_indices` / `jit_recent_indices`; always skip hash index rebuilds.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) fn advance_jit_skip_hash_indices(&mut self) -> bool {
         self.advance_jit_inner(false, true)
     }
@@ -964,7 +967,7 @@ impl PackedStorage {
                 self.recent_col_indices[col].entry(p).or_default().push(idx);
             }
         }
-        #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
         self.update_jit_indices();
         had_delta
     }
@@ -976,7 +979,7 @@ impl PackedStorage {
     /// have been added since the last build.
     ///
     /// Must be called after `advance()` / `advance_peek()` to keep JIT handles fresh.
-    #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) fn update_jit_indices(&mut self) {
         if self.jit_is_sink {
             return;
@@ -1089,10 +1092,25 @@ impl PackedStorage {
         self.recent.clear();
     }
 
+    /// A rebuild can change row indices even when the final length is the
+    /// same. Invalidate all positional views before publishing replacement rows.
+    fn invalidate_views(&mut self) {
+        self.interp_synced_count = self.count;
+        #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+        {
+            self.jit_indices.clear();
+            self.jit_recent_indices.clear();
+            self.jit_full_indexed_count = 0;
+            self.jit_index_is_edb_fmt = false;
+            self.jit_native = None;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.value_data.clear();
         self.packed_data.clear();
         self.count = 0;
+        self.invalidate_views();
         self.jit_dedup.clear();
         self.delta.clear();
         self.recent.clear();
@@ -1139,6 +1157,7 @@ impl PackedStorage {
     }
 
     pub fn retract_source(&mut self, source: SourceId) -> usize {
+        self.ensure_interp_synced();
         let keep: Vec<bool> = self.source_tags.iter().map(|&s| s != source).collect();
         let removed = keep.iter().filter(|&&k| !k).count();
         if removed == 0 {
@@ -1149,6 +1168,7 @@ impl PackedStorage {
     }
 
     pub fn retract_sources(&mut self, sources: &FxHashSet<SourceId>) -> usize {
+        self.ensure_interp_synced();
         let keep: Vec<bool> = self
             .source_tags
             .iter()
@@ -1172,6 +1192,7 @@ impl PackedStorage {
             }
             self.delta.clear();
             self.recent.clear();
+            self.invalidate_views();
             return;
         }
 
@@ -1209,6 +1230,7 @@ impl PackedStorage {
         self.packed_data = new_packed_data;
         self.source_tags = new_sources;
         self.count = new_count;
+        self.invalidate_views();
         self.jit_dedup = new_jit_dedup;
         self.indices = new_indices;
         self.delta.clear();
@@ -1285,8 +1307,7 @@ impl PackedStorage {
 impl Clone for PackedStorage {
     /// Clone all interpreter-side state.
     ///
-    /// `jit_native` is a rebuild cache; cloned instances start with `None` and
-    /// the cache is repopulated on the first `advance_jit()` call.
+    /// Native views and dedup storage have independent backing allocations.
     fn clone(&self) -> Self {
         Self {
             value_data: self.value_data.clone(),
@@ -1300,179 +1321,23 @@ impl Clone for PackedStorage {
             recent_col_indices: self.recent_col_indices.clone(),
             source_tags: self.source_tags.clone(),
             interp_synced_count: self.interp_synced_count,
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_indices: self.jit_indices.clone(),
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_recent_indices: self.jit_recent_indices.clone(),
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_full_indexed_count: self.jit_full_indexed_count,
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_is_edb: self.jit_is_edb,
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_is_sink: self.jit_is_sink,
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_index_is_edb_fmt: self.jit_index_is_edb_fmt,
             // Deep-clone jit_native so the cloned engine does not pay the full
             // build_native_projection rebuild cost on its first jit_advance_native call.
-            #[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_native: self.jit_native.as_ref().map(|n| n.deep_clone()),
             jit_dedup: self.jit_dedup.clone(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_packed_type_roundtrip() {
-        let types = [
-            (PackedType::I32, Value::I32(42), 42u32),
-            (PackedType::I32, Value::I32(-1), u32::MAX),
-            (PackedType::U32, Value::U32(100), 100),
-            (PackedType::Bool, Value::Bool(true), 1),
-            (PackedType::Bool, Value::Bool(false), 0),
-        ];
-        for (ty, val, expected_raw) in &types {
-            let packed = ty.pack(val).unwrap();
-            assert_eq!(packed, *expected_raw);
-            let unpacked = ty.unpack(packed);
-            assert_eq!(&unpacked, val);
-        }
-    }
-
-    #[test]
-    fn test_packed_string_roundtrip() {
-        let val = Value::string("hello");
-        let pt = PackedType::from_type_name("String").unwrap();
-        let packed = pt.pack(&val).unwrap();
-        let unpacked = pt.unpack(packed);
-        assert_eq!(unpacked, val);
-        assert_eq!(format!("{unpacked}"), "hello");
-    }
-
-    /// Helper: unwrap insert result (panics on type mismatch, fine for tests).
-    fn insert(rel: &mut PackedStorage, tuple: Tuple) -> bool {
-        rel.insert(tuple).unwrap()
-    }
-
-    /// Helper: unwrap insert_with_source result.
-    fn insert_src(rel: &mut PackedStorage, tuple: Tuple, source: SourceId) -> bool {
-        rel.try_insert_with_source(tuple, source).unwrap()
-    }
-
-    #[test]
-    fn test_packed_storage_insert_dedup() {
-        let mut rel = PackedStorage::new(vec![PackedType::I32, PackedType::I32]);
-        let t1 = vec![Value::I32(1), Value::I32(2)];
-        let t2 = vec![Value::I32(3), Value::I32(4)];
-
-        assert!(insert(&mut rel, t1.clone()));
-        assert!(!insert(&mut rel, t1.clone())); // duplicate
-        assert!(insert(&mut rel, t2.clone()));
-        assert_eq!(rel.len(), 2);
-        assert!(rel.contains(&t1));
-        assert!(rel.contains(&t2));
-        assert!(!rel.contains(&[Value::I32(5), Value::I32(6)]));
-    }
-
-    #[test]
-    fn test_packed_storage_index_lookup() {
-        let mut rel = PackedStorage::new(vec![PackedType::I32, PackedType::I32]);
-        insert(&mut rel, vec![Value::I32(1), Value::I32(10)]);
-        insert(&mut rel, vec![Value::I32(1), Value::I32(20)]);
-        insert(&mut rel, vec![Value::I32(2), Value::I32(30)]);
-
-        assert_eq!(rel.lookup(0, &Value::I32(1)).len(), 2);
-        assert_eq!(rel.lookup(0, &Value::I32(2)).len(), 1);
-        assert_eq!(rel.lookup(1, &Value::I32(10)).len(), 1);
-        assert_eq!(rel.lookup(0, &Value::I32(99)).len(), 0);
-    }
-
-    #[test]
-    fn test_packed_storage_delta_advance() {
-        let mut rel = PackedStorage::new(vec![PackedType::I32]);
-        insert(&mut rel, vec![Value::I32(1)]);
-        insert(&mut rel, vec![Value::I32(2)]);
-
-        assert!(rel.has_delta());
-        assert!(rel.advance());
-        assert!(!rel.has_delta());
-        assert_eq!(rel.recent.len(), 2);
-
-        // Recent lookup works
-        assert_eq!(rel.lookup_recent(0, &Value::I32(1)).len(), 1);
-        assert_eq!(rel.lookup_recent(0, &Value::I32(2)).len(), 1);
-
-        insert(&mut rel, vec![Value::I32(3)]);
-        assert!(rel.advance());
-        assert_eq!(rel.recent.len(), 1);
-        assert_eq!(rel.len(), 3);
-    }
-
-    #[test]
-    fn test_packed_storage_retract() {
-        let src_a = SourceId(1);
-        let src_b = SourceId(2);
-        let mut rel = PackedStorage::new(vec![PackedType::I32, PackedType::I32]);
-        insert_src(&mut rel, vec![Value::I32(1), Value::I32(2)], src_a);
-        insert_src(&mut rel, vec![Value::I32(3), Value::I32(4)], src_b);
-        insert_src(&mut rel, vec![Value::I32(5), Value::I32(6)], src_a);
-        assert_eq!(rel.len(), 3);
-
-        assert_eq!(rel.retract_source(src_a), 2);
-        assert_eq!(rel.len(), 1);
-        assert!(rel.contains(&[Value::I32(3), Value::I32(4)]));
-        assert!(!rel.contains(&[Value::I32(1), Value::I32(2)]));
-    }
-
-    #[test]
-    fn test_packed_storage_iter() {
-        let mut rel = PackedStorage::new(vec![PackedType::I32, PackedType::I32]);
-        insert(&mut rel, vec![Value::I32(1), Value::I32(2)]);
-        insert(&mut rel, vec![Value::I32(3), Value::I32(4)]);
-
-        let tuples: Vec<&[Value]> = rel.iter().collect();
-        assert_eq!(tuples.len(), 2);
-        assert_eq!(tuples[0], &[Value::I32(1), Value::I32(2)]);
-        assert_eq!(tuples[1], &[Value::I32(3), Value::I32(4)]);
-    }
-
-    #[test]
-    fn test_packed_negative_i32() {
-        let mut rel = PackedStorage::new(vec![PackedType::I32]);
-        insert(&mut rel, vec![Value::I32(-1)]);
-        insert(&mut rel, vec![Value::I32(-100)]);
-        insert(&mut rel, vec![Value::I32(0)]);
-
-        assert_eq!(rel.len(), 3);
-        assert!(rel.contains(&[Value::I32(-1)]));
-        assert!(rel.contains(&[Value::I32(-100)]));
-        assert!(rel.contains(&[Value::I32(0)]));
-
-        // Verify round-trip through iter
-        let vals: Vec<i32> = rel
-            .iter()
-            .map(|t| {
-                if let Value::I32(n) = t[0] {
-                    n
-                } else {
-                    panic!()
-                }
-            })
-            .collect();
-        assert!(vals.contains(&-1));
-        assert!(vals.contains(&-100));
-        assert!(vals.contains(&0));
-    }
-
-    #[test]
-    fn test_try_packed_col_types() {
-        assert!(try_packed_col_types(&[]).is_none());
-        assert!(try_packed_col_types(&[Some("i32".into()), Some("i32".into())]).is_some());
-        assert!(try_packed_col_types(&[Some("i32".into()), Some("String".into())]).is_some());
-        assert!(try_packed_col_types(&[Some("i32".into()), None]).is_none());
-        assert!(try_packed_col_types(&[Some("i32".into()), Some("f64".into())]).is_none());
     }
 }

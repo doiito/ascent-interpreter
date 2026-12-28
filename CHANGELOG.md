@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Added
+
+- Linux AArch64 stratum JIT with indexed scans, sorted intersections and batched output.
+- Per-run JIT statistics, a shared compiler entry limit, CLI and REPL diagnostics, cooperative timeouts and iteration controls.
+- Registered in-memory source fragments and grouped percentile aggregation with tests against Ascent 0.8.1.
+- Native and cross-target acceptance gates, differential tests, concurrent cache stress and performance comparisons.
+
+### Changed
+
+- Independent development in doiito/ascent-interpreter. Pinned Rust 1.98.1 and dynasmrt 5.1.0.
+- Unknown aggregators and malformed percentile parameters now fail during engine compilation.
+
+### Fixed
+
+- Corrected cache identity, wide anti-joins, checked x86-64 arithmetic, unsigned merge ordering, short-circuit evaluation and aggregate binding.
+- Preserved deduplication state during growth and copying. Rebuild affected results and indices after retraction.
+- Avoided overflow when averaging large signed 64-bit integer inputs.
+
 ## [0.2.1-alpha.1] - 2026-04-26
 
 ### Fixed

@@ -16,6 +16,7 @@ use crate::syntax::utils::{expr_to_ident, join_spans};
 
 mod kw {
     syn::custom_keyword!(relation);
+    syn::custom_keyword!(include_source);
     syn::custom_keyword!(lattice);
     syn::custom_keyword!(agg);
     syn::custom_keyword!(ident);
@@ -532,6 +533,7 @@ impl std::fmt::Debug for AggregatorNode {
 }
 
 /// A rule: `head <-- body;` or `head;` (for facts).
+#[derive(Clone)]
 pub struct RuleNode {
     pub head_clauses: Punctuated<HeadItemNode, Token![,]>,
     pub body_items: Vec<BodyItemNode>,
@@ -627,8 +629,59 @@ pub struct AscentProgram {
     pub macros: Vec<MacroDefNode>,
 }
 
+/// Explicit, in-memory source fragments for top-level `include_source!(path);`.
+/// Paths identify registered syntax. Parsing never reads files or loads Rust modules.
+#[derive(Default, Debug)]
+pub struct SourceRegistry {
+    fragments: std::collections::HashMap<String, AscentProgram>,
+}
+
+impl SourceRegistry {
+    /// Register the body of an Ascent source under a module-style name.
+    pub fn register(&mut self, name: &str, source: &str) -> Result<()> {
+        use syn::parse::Parser;
+        let path = syn::Path::parse_mod_style.parse_str(name)?;
+        let key = path.to_token_stream().to_string();
+        if self.fragments.contains_key(&key) {
+            return Err(syn::Error::new_spanned(path, "duplicate source name"));
+        }
+        let fragment: AscentProgram = syn::parse_str(source)?;
+        if fragment.signatures.is_some() || !fragment.attributes.is_empty() {
+            return Err(syn::Error::new_spanned(
+                path,
+                "source must contain only declarations, macros and rules",
+            ));
+        }
+        self.fragments.insert(key, fragment);
+        Ok(())
+    }
+
+    /// Expand top-level includes and reject conflicting relation declarations.
+    pub fn parse(&self, source: &str) -> Result<AscentProgram> {
+        use syn::parse::Parser;
+        let program = (|input: ParseStream| AscentProgram::parse_with_registry(input, Some(self)))
+            .parse_str(source)?;
+        let mut names = std::collections::HashSet::new();
+        for relation in &program.relations {
+            if !names.insert(relation.name.to_string()) {
+                return Err(syn::Error::new(
+                    relation.name.span(),
+                    "duplicate relation after source expansion",
+                ));
+            }
+        }
+        Ok(program)
+    }
+}
+
 impl Parse for AscentProgram {
     fn parse(input: ParseStream) -> Result<Self> {
+        Self::parse_with_registry(input, None)
+    }
+}
+
+impl AscentProgram {
+    fn parse_with_registry(input: ParseStream, sources: Option<&SourceRegistry>) -> Result<Self> {
         let attributes = Attribute::parse_inner(input)?;
         let mut struct_attrs = Attribute::parse_outer(input)?;
         let signatures = if input.peek(Token![pub]) || input.peek(Token![struct]) {
@@ -650,7 +703,36 @@ impl Parse for AscentProgram {
                 Attribute::parse_outer(input)?
             };
 
-            if input.peek(kw::relation) || input.peek(kw::lattice) {
+            if input.peek(kw::include_source) && input.peek2(Token![!]) {
+                if !attrs.is_empty() {
+                    return Err(syn::Error::new(
+                        attrs[0].span(),
+                        "unexpected attribute on include_source",
+                    ));
+                }
+                let token = input.parse::<kw::include_source>()?;
+                let sources = sources.ok_or_else(|| {
+                    syn::Error::new(
+                        token.span,
+                        "include_source requires a top-level SourceRegistry parse",
+                    )
+                })?;
+                input.parse::<Token![!]>()?;
+                let content;
+                parenthesized!(content in input);
+                let path = syn::Path::parse_mod_style(&content)?;
+                if !content.is_empty() {
+                    return Err(content.error("expected one module path"));
+                }
+                input.parse::<Token![;]>()?;
+                let key = path.to_token_stream().to_string();
+                let fragment = sources.fragments.get(&key).ok_or_else(|| {
+                    syn::Error::new_spanned(path, format!("unknown source {key}"))
+                })?;
+                relations.extend(fragment.relations.iter().cloned());
+                rules.extend(fragment.rules.iter().cloned());
+                macros.extend(fragment.macros.iter().cloned());
+            } else if input.peek(kw::relation) || input.peek(kw::lattice) {
                 let mut relation_node = RelationNode::parse(input)?;
                 relation_node.attrs = attrs;
                 relations.push(relation_node);
@@ -692,135 +774,5 @@ impl From<&RelationNode> for RelationIdentity {
             column_types: relation_node.column_types.iter().cloned().collect(),
             is_lattice: relation_node.is_lattice,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_simple_program() {
-        let input = r#"
-            relation edge(i32, i32);
-            relation path(i32, i32);
-            path(x, y) <-- edge(x, y);
-            path(x, z) <-- edge(x, y), path(y, z);
-        "#;
-
-        let program: AscentProgram = syn::parse_str(input).unwrap();
-        assert_eq!(program.relations.len(), 2);
-        assert_eq!(program.rules.len(), 2);
-    }
-
-    #[test]
-    fn test_parse_lattice() {
-        let input = r#"
-            lattice shortest(i32, i32, Dual<u32>);
-            shortest(x, z, Dual(w + l)) <-- edge(x, y, w), shortest(y, z, ?Dual(l));
-        "#;
-
-        let program: AscentProgram = syn::parse_str(input).unwrap();
-        assert_eq!(program.relations.len(), 1);
-        assert!(program.relations[0].is_lattice);
-    }
-
-    #[test]
-    fn test_parse_aggregation() {
-        let input = r#"
-            relation number(i32);
-            relation lowest(i32);
-            lowest(y) <-- agg y = min(x) in number(x);
-        "#;
-
-        let program: AscentProgram = syn::parse_str(input).unwrap();
-        assert_eq!(program.rules.len(), 1);
-    }
-
-    #[test]
-    fn test_parse_negation() {
-        let input = r#"
-            relation a(i32);
-            relation b(i32);
-            a(x) <-- b(x), !a(x);
-        "#;
-
-        let program: AscentProgram = syn::parse_str(input).unwrap();
-        assert_eq!(program.rules.len(), 1);
-    }
-
-    #[test]
-    fn test_parse_generator() {
-        let input = r#"
-            relation number(i32);
-            number(x) <-- for x in 0..10;
-        "#;
-
-        let program: AscentProgram = syn::parse_str(input).unwrap();
-        assert_eq!(program.rules.len(), 1);
-    }
-
-    #[test]
-    fn test_parse_conditions() {
-        let input = r#"
-            relation number(i32);
-            relation even(i32);
-            even(x) <-- number(x), if x % 2 == 0;
-        "#;
-
-        let program: AscentProgram = syn::parse_str(input).unwrap();
-        assert_eq!(program.rules.len(), 1);
-    }
-
-    #[test]
-    fn test_parse_disjunction() {
-        let input = r#"
-            relation a(i32);
-            relation b(i32);
-            relation c(i32);
-            c(x) <-- (a(x) | b(x));
-        "#;
-
-        let program: AscentProgram = syn::parse_str(input).unwrap();
-        assert_eq!(program.rules.len(), 1);
-    }
-
-    #[test]
-    fn test_parse_fact() {
-        let input = r#"
-            relation edge(i32, i32);
-            edge(1, 2);
-        "#;
-
-        let program: AscentProgram = syn::parse_str(input).unwrap();
-        assert_eq!(program.rules.len(), 1);
-        assert!(program.rules[0].body_items.is_empty());
-    }
-
-    #[test]
-    fn test_parse_macro() {
-        let input = r#"
-            relation shared(i32);
-            macro wrap($x: expr) { shared($x) }
-            wrap!(42);
-        "#;
-
-        let program: AscentProgram = syn::parse_str(input).unwrap();
-        assert_eq!(program.macros.len(), 1);
-    }
-
-    #[test]
-    fn test_parse_with_struct() {
-        let input = r#"
-            struct MyProgram;
-            relation edge(i32, i32);
-        "#;
-
-        let program: AscentProgram = syn::parse_str(input).unwrap();
-        assert!(program.signatures.is_some());
-        assert_eq!(
-            program.signatures.unwrap().declaration.ident.to_string(),
-            "MyProgram"
-        );
     }
 }

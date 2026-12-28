@@ -2,18 +2,18 @@
 
 ## Running Programs
 
-The JIT compiler (`jit-asm` feature) is enabled by default. To run with JIT:
+Default builds include the JIT. Pass `--jit` to run eligible strata as native code. Use `--jit-stats` to enable it and print diagnostics to stderr.
 
 **REPL mode** — start an interactive session:
 
 ```bash
-cargo run
+cargo run -- --jit
 ```
 
 **File mode** — run a `.dl` program and print all non-empty relations:
 
 ```bash
-cargo run -- path/to/program.dl
+cargo run -- --jit-stats examples/paths.dl
 ```
 
 **Interpreter-only** (disable JIT):
@@ -22,7 +22,9 @@ cargo run -- path/to/program.dl
 cargo run --no-default-features -- path/to/program.dl
 ```
 
-**Help:**
+Use `--timeout-ms N` for a cooperative per-run time budget and `--max-iterations N` for a per-stratum iteration limit. Both accept nonnegative integers. A zero timeout stops before evaluation.
+
+**Help**
 
 ```bash
 cargo run -- -h
@@ -32,6 +34,7 @@ cargo run -- -h
 
 | Command | Alias | Description |
 |---------|-------|-------------|
+| `:jit` | | Show execution statistics from the latest evaluation |
 | `:help` | `:h` | Show help |
 | `:quit` | `:exit` | Exit the REPL |
 | `:dump` | `:d` | Print all non-empty relations |

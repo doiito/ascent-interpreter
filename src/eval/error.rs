@@ -28,6 +28,10 @@ pub enum EvalError {
     },
     /// Aggregator name not recognized.
     UnknownAggregator(String),
+    /// Invalid parameters for a built-in aggregator.
+    InvalidAggregator(String),
+    /// Cooperative elapsed-time limit reached at a rule or iteration boundary.
+    Timeout { limit: std::time::Duration },
     /// Fixpoint iteration limit exceeded.
     IterationLimitExceeded { limit: usize },
     /// Range too large to materialize.
@@ -66,6 +70,8 @@ impl fmt::Display for EvalError {
                 "arity mismatch for {relation}: expected {expected}, got {got}"
             ),
             Self::UnknownAggregator(name) => write!(f, "unknown aggregator: {name}"),
+            Self::InvalidAggregator(reason) => write!(f, "invalid aggregator: {reason}"),
+            Self::Timeout { limit } => write!(f, "evaluation timeout ({limit:?})"),
             Self::IterationLimitExceeded { limit } => {
                 write!(f, "fixpoint iteration limit exceeded ({limit})")
             }

@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! x86-64 JIT backend for Stage 4 stratum functions using dynasmrt.
 //!
 //! Supports rules with N `CClause` body items where clause 0 is a full scan
@@ -57,6 +58,7 @@ use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 
 use rustc_hash::FxHashMap;
 
+use super::plan::{is_interned_literal, literal_i32_imm};
 use crate::eval::compiled::{
     CAggArg, CAggregation, CBinOp, CClause, CClauseArg, CCondition, CExpr, CHeadClause, CUnOp,
 };
@@ -717,7 +719,7 @@ fn emit_native_edb_full_probe(
         ; mov eax, [r11 + rcx*4]            // val = vals[mid]
         ; cmp eax, r10d
         ; je =>bsearch_found                // hit: fall through
-        ; jl =>bsearch_right                // val < target → search right half
+        ; jb =>bsearch_right                // val < target → search right half
         ; lea edx, [rcx - 1]               // hi = mid - 1
         ; jmp =>bsearch_loop
         ; =>bsearch_right
@@ -731,84 +733,9 @@ fn emit_native_edb_full_probe(
 
 // ─── Merge intersection ───────────────────────────────────────────────────
 
-/// Detected pattern for a two-pointer sorted-merge intersection.
-///
-/// Fuses a col-scan level L (arity-2 EDB, one fresh col) with a fully-bound
-/// existence-check level L+1 (arity-2 EDB, no fresh cols) into a single
-/// two-pointer sorted-merge loop that eliminates the per-element hash probe.
-///
-/// Both relations must be native-path EDB (JitColIndex sorted vals arrays).
-struct MergePattern {
-    /// Flat handle index for the scan relation at level L (includes use_recent).
-    scan_flat_idx: usize,
-    /// Primary column for JitColIndex probe on the scan relation.
-    scan_primary_col: usize,
-    /// Flat handle index for the existence relation at level L+1 (always total).
-    exist_flat_idx: usize,
-    /// Primary column for JitColIndex probe on the existence relation.
-    exist_primary_col: usize,
-    /// Variable ID of the key for the existence probe (bound before level L).
-    exist_key_var: u32,
-    /// Variable ID bound as the fresh column from the scan level.
-    fresh_var: u32,
-    /// Index of level L+1 (the existence check level).
-    exist_level: usize,
-}
-
-/// Detect whether levels [level, level+1] form a merge-intersectable pattern.
-fn detect_merge_pattern(p: &EmitParams<'_>, level: usize) -> Option<MergePattern> {
-    if !p.use_jit_native {
-        return None;
-    }
-    let clause_l = &p.clauses[level];
-    if clause_l.args.len() != 2 || p.is_rec[level] {
-        return None;
-    }
-    // Scan level: exactly one fresh col (the col we iterate over).
-    if clause_l.fresh_cols.len() != 1 || clause_l.bound_cols.is_empty() {
-        return None;
-    }
-    let exist_level = level + 1;
-    if exist_level >= p.clauses.len() {
-        return None;
-    }
-    let clause_l1 = &p.clauses[exist_level];
-    if clause_l1.args.len() != 2 || p.is_rec[exist_level] {
-        return None;
-    }
-    // Existence check: fully-bound, total version.
-    if !clause_l1.fresh_cols.is_empty() || p.use_recent[exist_level] {
-        return None;
-    }
-    let (_, fresh_var_l) = clause_l.fresh_cols[0];
-    let scan_primary_col = clause_l.bound_cols[0];
-    // Classify clause_l1's args: one must be fresh_var_l (the merge key),
-    // the other must be a different Var (the key for the existence probe).
-    let (exist_primary_col, exist_key_var) = match (&clause_l1.args[0], &clause_l1.args[1]) {
-        (CClauseArg::Var(v0), CClauseArg::Var(v1)) => {
-            if *v1 == fresh_var_l && *v0 != fresh_var_l {
-                (0usize, *v0)
-            } else if *v0 == fresh_var_l && *v1 != fresh_var_l {
-                (1usize, *v1)
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-    let scan_flat_idx = p.rule_handle_base + level * 2 + if p.use_recent[level] { 1 } else { 0 };
-    let exist_flat_idx = p.rule_handle_base + exist_level * 2; // total (use_recent=false)
-    Some(MergePattern {
-        scan_flat_idx,
-        scan_primary_col,
-        exist_flat_idx,
-        exist_primary_col,
-        exist_key_var,
-        fresh_var: fresh_var_l,
-        exist_level,
-    })
-}
-
+#[path = "asm_codegen_support.rs"]
+mod support;
+use support::*;
 /// Emit a two-pointer sorted-merge intersection loop.
 ///
 /// Replaces the col-scan at `level` and the existence check at `level+1`.
@@ -977,7 +904,7 @@ fn emit_merge_scan_exist(
         ; mov r10d, [rax]              // a_val = *ptr_a
         ; cmp ecx, r10d
         ; je =>merge_match
-        ; jl =>merge_adv_b
+        ; jb =>merge_adv_b
         // b_val > a_val: advance ptr_a
         ; add rax, 4
         ; mov [rbp + ptr_a_slot], rax
@@ -994,7 +921,7 @@ fn emit_merge_scan_exist(
     // Clause L conditions
     for cond in &scan_clause.conditions {
         if let CCondition::If(expr) = cond {
-            emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+            emit_expr(asm, expr, p.var_locs, p.intern_cmp, merge_cont)?;
             dynasm!(asm; test eax, eax; jz =>merge_cont);
         }
     }
@@ -1002,7 +929,7 @@ fn emit_merge_scan_exist(
     let exist_clause = &p.clauses[mp.exist_level];
     for cond in &exist_clause.conditions {
         if let CCondition::If(expr) = cond {
-            emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+            emit_expr(asm, expr, p.var_locs, p.intern_cmp, merge_cont)?;
             dynasm!(asm; test eax, eax; jz =>merge_cont);
         }
     }
@@ -1010,7 +937,7 @@ fn emit_merge_scan_exist(
     if mp.exist_level + 1 == p.clauses.len() {
         // Terminal: emit rule-level conditions, anti-joins, and heads.
         for expr in p.rule_conds {
-            emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+            emit_expr(asm, expr, p.var_locs, p.intern_cmp, merge_cont)?;
             dynasm!(asm; test eax, eax; jz =>merge_cont);
         }
         emit_not_probes(
@@ -1066,90 +993,6 @@ fn emit_merge_scan_exist(
 }
 
 // ─── Expression compilation ───────────────────────────────────────────────
-
-/// Extract the raw 32-bit immediate to use for a literal value in an
-/// equality-context codegen position (bare literal load, clause-arg match,
-/// or Eq/Ne comparand): direct value for `I32`/`Bool`/`U32`, raw intern ID
-/// for `Interned` (sound for Eq/Ne — same ID means same value; NOT sound for
-/// ordering, see `check_literal_binop`). Returns `None` for any other
-/// literal type (unsupported).
-pub(crate) fn literal_i32_imm(v: &Value) -> Option<i32> {
-    match v {
-        Value::I32(n) => Some(*n),
-        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
-        Value::U32(n) => Some(*n as i32),
-        Value::Interned(_, id) => Some(*id as i32),
-        _ => None,
-    }
-}
-
-/// Is this expression a bare interned-literal leaf? Used to reject ordering
-/// comparisons against an interned literal (raw ID compare is unsound for
-/// Lt/Le/Gt/Ge — intern IDs reflect insertion order, not semantic order).
-pub(crate) fn is_interned_literal(e: &CExpr) -> bool {
-    matches!(e, CExpr::Literal(Value::Interned(..)))
-}
-
-/// Validate a literal used as one operand of a binary op (`VarBinLit`/`LitBinVar`).
-/// Eq/Ne are sound for any supported literal type (raw compare). Ordering
-/// (Lt/Le/Gt/Ge) against an interned literal is rejected — `jit_cmp_interned`
-/// is not wired for the literal-operand case (only var-var / var-var-via-Binary).
-fn check_literal_binop(op: CBinOp, lit: &Value) -> Result<(), String> {
-    if literal_i32_imm(lit).is_none() {
-        return Err(format!("asm: unsupported literal in binop: {lit:?}"));
-    }
-    if matches!(lit, Value::Interned(..))
-        && matches!(op, CBinOp::Lt | CBinOp::Le | CBinOp::Gt | CBinOp::Ge)
-    {
-        return Err(format!(
-            "asm: ordering ({op:?}) on interned literal not supported \
-             (raw ID compare would be unsound; jit_cmp_interned not wired for literal operands)"
-        ));
-    }
-    Ok(())
-}
-
-fn check_expr(expr: &CExpr) -> Result<(), String> {
-    match expr {
-        CExpr::Var(_) | CExpr::DerefVar(_) => Ok(()),
-        CExpr::Literal(v) => {
-            if literal_i32_imm(v).is_some() {
-                Ok(())
-            } else {
-                Err(format!("asm: unsupported literal: {v:?}"))
-            }
-        }
-        CExpr::VarBinVar(op, _, _) => check_binop(*op),
-        CExpr::VarBinLit(op, _, lit) | CExpr::LitBinVar(op, lit, _) => {
-            check_binop(*op)?;
-            check_literal_binop(*op, lit)
-        }
-        CExpr::Binary(op, a, b) => {
-            check_binop(*op)?;
-            check_expr(a)?;
-            check_expr(b)?;
-            if matches!(op, CBinOp::Lt | CBinOp::Le | CBinOp::Gt | CBinOp::Ge)
-                && (is_interned_literal(a) || is_interned_literal(b))
-            {
-                return Err(format!(
-                    "asm: ordering ({op:?}) on interned literal not supported \
-                     (raw ID compare would be unsound; jit_cmp_interned not wired for literal operands)"
-                ));
-            }
-            Ok(())
-        }
-        CExpr::Unary(CUnOp::Not | CUnOp::Neg | CUnOp::Deref, i) => check_expr(i),
-        _ => Err(format!("asm: unsupported expr: {expr:?}")),
-    }
-}
-
-fn check_binop(op: CBinOp) -> Result<(), String> {
-    use CBinOp::*;
-    match op {
-        Add | Sub | Mul | Div | Rem | Eq | Ne | Lt | Le | Gt | Ge | And | Or | BitAnd | BitOr
-        | BitXor | Shl | Shr => Ok(()),
-    }
-}
 
 /// Address of head-tuple column `col` on the stack.
 fn head_col_slot(var_count: usize, max_head_arity: usize, col: usize) -> i32 {
@@ -1210,12 +1053,12 @@ fn find_interned_table_for_ordering(
 /// For ordering comparisons on interned variables, emits a callback to
 /// `jit_cmp_interned` instead of raw `cmp eax, ecx` (which would compare
 /// intern IDs rather than semantic values).
-#[allow(clippy::only_used_in_recursion)]
 fn emit_expr(
     asm: &mut Assembler,
     expr: &CExpr,
     var_locs: &[VarLoc],
     icmp: &InternCmp,
+    invalid: DynamicLabel,
 ) -> Result<(), String> {
     match expr {
         CExpr::Var(id) => emit_load_var(asm, var_locs, *id),
@@ -1233,7 +1076,7 @@ fn emit_expr(
             } else {
                 emit_load_var(asm, var_locs, *a);
                 emit_load_var_ecx(asm, var_locs, *b);
-                emit_binop(asm, *op)?;
+                emit_binop(asm, *op, invalid);
             }
         }
         CExpr::VarBinLit(op, a, lit) => {
@@ -1244,20 +1087,43 @@ fn emit_expr(
             let n = literal_i32_imm(lit)
                 .ok_or_else(|| format!("asm: VarBinLit unsupported literal: {lit:?}"))?;
             dynasm!(asm; mov ecx, n);
-            emit_binop(asm, *op)?;
+            emit_binop(asm, *op, invalid);
         }
         CExpr::LitBinVar(op, lit, b) => {
             let n = literal_i32_imm(lit)
                 .ok_or_else(|| format!("asm: LitBinVar unsupported literal: {lit:?}"))?;
             dynasm!(asm; mov eax, n);
             emit_load_var_ecx(asm, var_locs, *b);
-            emit_binop(asm, *op)?;
+            emit_binop(asm, *op, invalid);
         }
         CExpr::Binary(op, a, b) => {
-            emit_expr(asm, b, var_locs, icmp)?;
-            dynasm!(asm; push rax);
-            emit_expr(asm, a, var_locs, icmp)?;
-            dynasm!(asm; pop rcx);
+            emit_expr(asm, a, var_locs, icmp, invalid)?;
+            let done = asm.new_dynamic_label();
+            if matches!(op, CBinOp::And | CBinOp::Or) {
+                if matches!(op, CBinOp::And) {
+                    dynasm!(asm; test eax, eax; jz =>done);
+                } else {
+                    dynasm!(asm; test eax, eax; jnz =>done);
+                }
+                emit_expr(asm, b, var_locs, icmp, invalid)?;
+                dynasm!(asm; =>done);
+                return Ok(());
+            }
+            // Keep 16-byte alignment for nested calls. Each invalid RHS
+            // unwinds exactly its own spill before propagating to the caller.
+            let unwind = asm.new_dynamic_label();
+            dynasm!(asm; sub rsp, 16; mov [rsp], rax);
+            emit_expr(asm, b, var_locs, icmp, unwind)?;
+            dynasm!(asm
+                ; mov ecx, eax
+                ; mov eax, [rsp]
+                ; add rsp, 16
+                ; jmp =>done
+                ; =>unwind
+                ; add rsp, 16
+                ; jmp =>invalid
+                ; =>done
+            );
             // For Binary with ordering ops, check if sub-exprs reference interned vars.
             let lhs_var = match a.as_ref() {
                 CExpr::Var(id) | CExpr::DerefVar(id) => Some(*id),
@@ -1272,26 +1138,26 @@ fn emit_expr(
             {
                 emit_interned_cmp(asm, *op, data, vtable, icmp.addr);
             } else {
-                emit_binop(asm, *op)?;
+                emit_binop(asm, *op, invalid);
             }
         }
         CExpr::DerefVar(id) => emit_load_var(asm, var_locs, *id),
         CExpr::Unary(CUnOp::Not, i) => {
-            emit_expr(asm, i, var_locs, icmp)?;
+            emit_expr(asm, i, var_locs, icmp, invalid)?;
             dynasm!(asm; xor eax, 1i8);
         }
         CExpr::Unary(CUnOp::Neg, i) => {
-            emit_expr(asm, i, var_locs, icmp)?;
+            emit_expr(asm, i, var_locs, icmp, invalid)?;
             dynasm!(asm; neg eax);
         }
-        CExpr::Unary(CUnOp::Deref, i) => emit_expr(asm, i, var_locs, icmp)?,
+        CExpr::Unary(CUnOp::Deref, i) => emit_expr(asm, i, var_locs, icmp, invalid)?,
         _ => return Err(format!("asm: unsupported expr: {expr:?}")),
     }
     Ok(())
 }
 
 /// Apply binary op: eax op ecx → eax.
-fn emit_binop(asm: &mut Assembler, op: CBinOp) -> Result<(), String> {
+fn emit_binop(asm: &mut Assembler, op: CBinOp, invalid: DynamicLabel) {
     use CBinOp::*;
     match op {
         Add => dynasm!(asm; add eax, ecx),
@@ -1308,14 +1174,34 @@ fn emit_binop(asm: &mut Assembler, op: CBinOp) -> Result<(), String> {
         BitAnd => dynasm!(asm; and eax, ecx),
         BitOr => dynasm!(asm; or eax, ecx),
         BitXor => dynasm!(asm; xor eax, ecx),
-        Shl => dynasm!(asm; shl eax, cl),
-        Shr => dynasm!(asm; sar eax, cl),
-        // cdq sign-extends eax into edx:eax; idiv ecx: quotient→eax, remainder→edx.
-        // rdx is documented as clobbered by emit_expr, so this is safe.
-        Div => dynasm!(asm; cdq; idiv ecx),
-        Rem => dynasm!(asm; cdq; idiv ecx; mov eax, edx),
+        Shl | Shr => {
+            // x86 masks the shift count. Datalog rejects out-of-range counts.
+            dynasm!(asm; cmp ecx, 32; jae =>invalid);
+            if matches!(op, Shl) {
+                dynasm!(asm; shl eax, cl);
+            } else {
+                dynasm!(asm; sar eax, cl);
+            }
+        }
+        Div | Rem => {
+            // IDIV traps on zero and on MIN / -1, including for remainder.
+            let valid = asm.new_dynamic_label();
+            dynasm!(asm
+                ; test ecx, ecx
+                ; jz =>invalid
+                ; cmp ecx, -1
+                ; jne =>valid
+                ; cmp eax, i32::MIN
+                ; je =>invalid
+                ; =>valid
+                ; cdq
+                ; idiv ecx
+            );
+            if matches!(op, Rem) {
+                dynasm!(asm; mov eax, edx);
+            }
+        }
     }
-    Ok(())
 }
 
 // ─── Column binding ───────────────────────────────────────────────────────
@@ -1384,7 +1270,7 @@ fn emit_bind_col_value(
         _ => {
             return Err(format!(
                 "asm: col_value: unsupported free col arg: {:?}",
-                &clause.args[free_col]
+                clause.args[free_col]
             ));
         }
     }
@@ -1393,405 +1279,9 @@ fn emit_bind_col_value(
 
 // ─── Head emission ────────────────────────────────────────────────────────
 
-/// Build and insert all heads.
-///
-/// Non-native path: inline dedup probe for duplicates, then `packed_try_insert`.
-///
-/// Native path (Step 5): fully inline — JitTupleSet probe for dedup, then
-/// direct write to `JitRelData.data` + JitTupleSet insert.  Growth callbacks
-/// (`jit_rel_data_grow`, `jit_tuple_set_grow`) are called only on overflow.
-#[allow(clippy::too_many_arguments)]
-fn emit_heads(
-    asm: &mut Assembler,
-    heads: &[CHeadClause],
-    rule_i: usize,
-    var_count: usize,
-    max_head_arity: usize,
-    max_depth: usize,
-    pti: usize,
-    var_locs: &[VarLoc],
-    // When true, write directly to JitRelData (head_rels[flat_hi]) without any Rust
-    // call in the common case.  CTX_SLOT holds a *mut StratumStage4NativeCtx.
-    use_jit_native: bool,
-    rule_head_base: usize,
-    jit_rel_data_grow_addr: usize,
-    jit_tuple_set_grow_addr: usize,
-    icmp: &InternCmp,
-) -> Result<(), String> {
-    // Precompute native ctx array-ptr cache slots (used throughout native write path).
-    let hr_slot = if use_jit_native {
-        native_head_rels_slot(var_count, max_head_arity, max_depth)
-    } else {
-        0
-    };
-    let htr_slot = if use_jit_native {
-        native_head_total_rels_slot(var_count, max_head_arity, max_depth)
-    } else {
-        0
-    };
-
-    for (hi, head) in heads.iter().enumerate() {
-        let arity = head.args.len();
-        let hoff: i32 = (hi as i32) * 8;
-        let t0_off = head_col_slot(var_count, max_head_arity, 0);
-
-        for (col, arg) in head.args.iter().enumerate() {
-            emit_expr(asm, arg, var_locs, icmp)?;
-            dynasm!(asm; mov [rbp + head_col_slot(var_count, max_head_arity, col)], eax);
-        }
-
-        if use_jit_native {
-            // ── Step 5: fully inline native write path ──────────────────────────
-            //
-            // Layout refs:
-            //   StratumStage4NativeCtx:
-            //     head_rels @ 24  (*mut *mut JitRelData)
-            //   JitRelData:
-            //     data      @  0  (*mut u32)
-            //     len       @  8  (u64)
-            //     cap       @ 16  (u64)
-            //     tuple_set @ 32  (JitTupleSet embedded, 24 bytes)
-            //     arity     @ 56  (u32)
-            //   JitTupleSet (at JitRelData+32):
-            //     slots     @  0  (*mut u32)   → absolute: JitRelData+32
-            //     mask      @  8  (u64)        → absolute: JitRelData+40
-            //     len       @ 16  (u64)        → absolute: JitRelData+48
-            //
-            // flat_hi = rule_head_base + hi; head_rels[flat_hi] = *mut JitRelData (.new buf)
-            //
-            // Register protocol:
-            //   rdi = *mut JitRelData (reloaded after any call)
-            //   r8  = tuple_set.slots (*mut u32)
-            //   r9  = tuple_set.mask (u64)
-            //   r10 = probe slot index (u64)
-            //   rdx = hash_tag (u32; non-zero)
-            //   rsi, rcx, rax = scratch
-
-            let flat_hi = rule_head_base + hi;
-            let flat_hi_i32 = (flat_hi * 8) as i32;
-
-            if arity == 0 {
-                // Zero-arity head: set new.len to 1 if not already 1 (idempotent).
-                // No tuple_set probe needed — arity-0 has exactly one possible fact.
-                // JitRelData.len @ 8; if already 1, skip write.
-                let head_done_0 = asm.new_dynamic_label();
-                dynasm!(asm
-                    ; mov rdi, [rbp + hr_slot]         // head_rels (pre-cached)
-                    ; mov rdi, [rdi + flat_hi_i32]     // *mut JitRelData
-                    ; mov rax, [rdi + 8]               // len
-                    ; test rax, rax
-                    ; jnz =>head_done_0                // if len != 0 → already inserted
-                    ; mov rax, 1i32
-                    ; mov [rdi + 8], rax               // set len = 1
-                    ; =>head_done_0
-                );
-                continue;
-            }
-
-            let head_done = asm.new_dynamic_label();
-            let write_path = asm.new_dynamic_label();
-            let stride = (arity + 1) as i32;
-
-            // ── 1. Compute tuple hash (shared for both probes) ───────────────────
-            //   h = 0x9e3779b9; for each word w: h = h*0x9e3779b9 + w; if h==0: h=1
-            dynasm!(asm; mov edx, 0x9e3779b9u32 as i32);
-            for col in 0..arity {
-                dynasm!(asm
-                    ; imul edx, edx, 0x9e3779b9u32 as i32
-                    ; add edx, [rbp + head_col_slot(var_count, max_head_arity, col)]
-                );
-            }
-            {
-                let hash_nonzero = asm.new_dynamic_label();
-                dynasm!(asm; test edx, edx; jnz =>hash_nonzero; mov edx, 1; =>hash_nonzero);
-            }
-            // rdx = hash_tag (non-zero)
-
-            // ── 2a. Cross-iteration dedup: probe total.tuple_set ─────────────────
-            //   head_total_rels is pre-cached in htr_slot.
-            //   total.tuple_set.slots @ JitRelData+32, mask @ JitRelData+40
-            {
-                dynasm!(asm
-                    ; mov rdi, [rbp + htr_slot]        // head_total_rels (pre-cached)
-                    ; mov rdi, [rdi + flat_hi_i32]     // *mut JitRelData (total)
-                    ; mov r8, [rdi + 32]               // total.tuple_set.slots
-                    ; mov r9, [rdi + 40]               // total.tuple_set.mask
-                    ; mov r10, rdx                     // slot = hash & mask
-                    ; and r10, r9
-                );
-                let total_probe_lp = asm.new_dynamic_label();
-                let total_probe_next = asm.new_dynamic_label();
-                let total_probe_miss = asm.new_dynamic_label();
-                dynasm!(asm; =>total_probe_lp);
-                dynasm!(asm; imul rcx, r10, stride);
-                dynasm!(asm
-                    ; mov eax, [r8 + rcx*4]
-                    ; test eax, eax
-                    ; jz =>total_probe_miss    // empty → not in total
-                    ; cmp eax, edx
-                    ; jne =>total_probe_next   // hash mismatch
-                );
-                for col in 0..arity {
-                    let field_off = ((1 + col) as i32) * 4;
-                    dynasm!(asm
-                        ; mov eax, [r8 + rcx*4 + field_off]
-                        ; cmp eax, [rbp + head_col_slot(var_count, max_head_arity, col)]
-                        ; jne =>total_probe_next
-                    );
-                }
-                // Found in total → cross-iteration duplicate, skip
-                dynasm!(asm; jmp =>head_done);
-                dynasm!(asm; =>total_probe_next);
-                dynasm!(asm; inc r10; and r10, r9; jmp =>total_probe_lp);
-                dynasm!(asm; =>total_probe_miss);
-                // Not in total → check new (within-iteration dedup)
-            }
-
-            // ── 2b. Within-iteration dedup: probe new.tuple_set ──────────────────
-            //   head_rels is pre-cached in hr_slot.
-            //   Reuse r10 as slot (recompute from hash & mask of new.tuple_set).
-            {
-                dynasm!(asm
-                    ; mov rdi, [rbp + hr_slot]         // head_rels (pre-cached)
-                    ; mov rdi, [rdi + flat_hi_i32]     // *mut JitRelData (new)
-                    ; mov r8, [rdi + 32]               // new.tuple_set.slots
-                    ; mov r9, [rdi + 40]               // new.tuple_set.mask
-                    ; mov r10, rdx                     // slot = hash & mask
-                    ; and r10, r9
-                );
-                let probe_lp = asm.new_dynamic_label();
-                let probe_next = asm.new_dynamic_label();
-                dynasm!(asm; =>probe_lp);
-                dynasm!(asm; imul rcx, r10, stride);
-                dynasm!(asm
-                    ; mov eax, [r8 + rcx*4]
-                    ; test eax, eax
-                    ; jz =>write_path          // empty → not found, proceed to write
-                    ; cmp eax, edx
-                    ; jne =>probe_next
-                );
-                for col in 0..arity {
-                    let field_off = ((1 + col) as i32) * 4;
-                    dynasm!(asm
-                        ; mov eax, [r8 + rcx*4 + field_off]
-                        ; cmp eax, [rbp + head_col_slot(var_count, max_head_arity, col)]
-                        ; jne =>probe_next
-                    );
-                }
-                // All match → within-iteration duplicate, skip
-                dynasm!(asm; jmp =>head_done);
-                dynasm!(asm; =>probe_next);
-                dynasm!(asm; inc r10; and r10, r9; jmp =>probe_lp);
-                // (write_path follows below — rdi still = *mut JitRelData (new))
-            }
-
-            // ── 6. write_path: new tuple — write to JitRelData.data + tuple_set ──
-            dynasm!(asm; =>write_path);
-            // r10 = empty slot index (save across grow calls by using callee-saved pattern)
-            // rdx = hash_tag
-            // rdi = *mut JitRelData
-            // r8  = slots ptr (may need reload after jit_rel_data_grow if data changed)
-            // r9  = mask
-
-            // 6a. Check capacity; call jit_rel_data_grow if full
-            //   len @ rdi+8, cap @ rdi+16
-            {
-                let skip_grow = asm.new_dynamic_label();
-                dynasm!(asm
-                    ; mov rsi, [rdi + 8]    // len
-                    ; mov rcx, [rdi + 16]   // cap
-                    ; cmp rsi, rcx
-                    ; jne =>skip_grow
-                    // Save r10 (slot) and rdx (hash) across the grow call.
-                    // r10 and rdx are caller-saved; push/pop around call.
-                    ; push r10
-                    ; push rdx
-                    // rdi already = *mut JitRelData (first arg)
-                    ; mov rax, QWORD jit_rel_data_grow_addr as _
-                    ; call rax
-                    // Restore
-                    ; pop rdx
-                    ; pop r10
-                    // Reload rdi (clobbered by call); use pre-cached head_rels slot
-                    ; mov rdi, [rbp + hr_slot]
-                    ; mov rdi, [rdi + flat_hi_i32]
-                    ; =>skip_grow
-                );
-            }
-
-            // 6b. Write arity words to data[len * arity]
-            //   data @ rdi+0, len @ rdi+8 (reload after possible grow)
-            dynasm!(asm
-                ; mov rsi, [rdi + 8]         // len (reload)
-                ; mov rcx, [rdi]             // data ptr
-                ; imul rax, rsi, (arity * 4) as i32  // byte offset = len * arity * 4
-                ; add rcx, rax               // write_ptr = data + len*arity*4
-            );
-            for col in 0..arity {
-                dynasm!(asm
-                    ; mov eax, [rbp + head_col_slot(var_count, max_head_arity, col)]
-                    ; mov [rcx + (col * 4) as i32], eax
-                );
-            }
-            // Increment len (rdi = *mut JitRelData, len @ offset 8)
-            dynasm!(asm
-                ; mov rax, [rdi + 8]
-                ; inc rax
-                ; mov [rdi + 8], rax
-            );
-
-            // 6c. Insert into JitTupleSet at the empty slot (r10 = slot, rdx = hash_tag)
-            //   slots ptr may be stale if jit_rel_data_grow moved data — but JitRelData
-            //   itself didn't move, so reload r8/r9 from rdi+32/rdi+40.
-            dynasm!(asm
-                ; mov r8, [rdi + 32]   // reload slots ptr (in case grow ran)
-                ; mov r9, [rdi + 40]   // reload mask
-            );
-            // Write slot: slots[r10*stride + 0] = hash_tag; slots[r10*stride + k+1] = col[k]
-            dynasm!(asm; imul rcx, r10, stride); // rcx = r10 * stride (word index)
-            dynasm!(asm; mov [r8 + rcx*4], edx); // write hash_tag
-            for col in 0..arity {
-                let field_off = ((1 + col) as i32) * 4;
-                dynasm!(asm
-                    ; mov eax, [rbp + head_col_slot(var_count, max_head_arity, col)]
-                    ; mov [r8 + rcx*4 + field_off], eax
-                );
-            }
-            // Increment tuple_set.len (JitRelData+48 = JitRelData.tuple_set.len)
-            dynasm!(asm
-                ; mov rax, [rdi + 48]
-                ; inc rax
-                ; mov [rdi + 48], rax
-            );
-
-            // 6d. Load-factor check: if (new_len)*10 > (mask+1)*7 → call jit_tuple_set_grow
-            //   new_len = tuple_set.len (just incremented), mask = r9
-            //   (mask+1) is a power of two → cap_in_slots
-            //   condition: len*10 > cap*7  →  len*10 > (mask+1)*7
-            {
-                let no_ts_grow = asm.new_dynamic_label();
-                dynasm!(asm
-                    ; mov rax, [rdi + 48]         // tuple_set.len (JitRelData+48)
-                    ; imul rax, rax, 10i8
-                    ; lea rcx, [r9 + 1]           // cap = mask + 1
-                    ; imul rcx, rcx, 7i8
-                    ; cmp rax, rcx
-                    ; jle =>no_ts_grow
-                    // call jit_tuple_set_grow(ts: *mut JitTupleSet, arity: u32)
-                    // ts = rdi + 32, arity = compile-time constant
-                    ; push r10
-                    ; push rdx
-                    ; lea rdi, [rdi + 32]          // rdi = &JitRelData.tuple_set
-                    ; mov esi, arity as i32
-                    ; mov rax, QWORD jit_tuple_set_grow_addr as _
-                    ; call rax
-                    ; pop rdx
-                    ; pop r10
-                    ; =>no_ts_grow
-                );
-                // Note: after jit_tuple_set_grow, r8/r9 are stale, but we don't need them
-                // again (insert is already done; the grow only rehashes existing entries).
-            }
-
-            dynasm!(asm; =>head_done);
-            continue;
-        }
-
-        if arity == 0 {
-            // Zero-arity: no dedup table in JIT; fall back to packed_try_insert.
-            load_rule_ctx!(asm, rule_i);
-            dynasm!(asm
-                ; mov rax, [rax + 16i8]
-                ; mov r8, [rax + hoff]
-            );
-            dynasm!(asm; mov rdi, r8; xor rsi, rsi; xor edx, edx);
-            call_abs!(asm, pti);
-            continue;
-        }
-
-        // Load JitDedupHandle for this head:
-        //   rule_ctx->head_dedup_handles[hi] → *mut JitDedupHandle
-        //   JitDedupHandle: entries @ 0, cap @ 8
-        load_rule_ctx!(asm, rule_i);
-        dynasm!(asm
-            ; mov rax, [rax + 32i8]      // head_dedup_handles ptr
-            ; mov r10, [rax + hoff]      // *mut JitDedupHandle
-            ; mov r11, [r10]             // r11 = entries (*mut u32)
-            ; mov r10d, [r10 + 8i8]     // r10d = cap (u32)
-        );
-
-        let call_insert = asm.new_dynamic_label();
-        let after_emit = asm.new_dynamic_label();
-
-        // If cap == 0, the dedup table is uninitialized; must insert via Rust.
-        dynasm!(asm; test r10d, r10d; jz =>call_insert);
-
-        // Compute hash (same as jit_dedup_hash / tuple_hash): h = 0x9e3779b9; for each word: h = h*KNUTH + word
-        dynasm!(asm; mov eax, 0x9e3779b9u32 as i32);
-        for col in 0..arity {
-            dynasm!(asm
-                ; imul eax, eax, 0x9e3779b9u32 as i32
-                ; add eax, [rbp + head_col_slot(var_count, max_head_arity, col)]
-            );
-        }
-        // Remap hash 0 → 1 (avoid sentinel JITDEDUP_EMPTY = 0)
-        dynasm!(asm; test eax, eax; jnz >hash_nonzero_d; mov eax, 1; hash_nonzero_d:);
-
-        // probe: mask = cap - 1 (in rcx), slot = hash & mask (in rdx)
-        dynasm!(asm
-            ; lea rcx, [r10 - 1]
-            ; mov edx, eax
-            ; and rdx, rcx
-        );
-
-        let stride_d = ((arity + 1) * 4) as i32;
-        let probe_lp = asm.new_dynamic_label();
-        let probe_nx = asm.new_dynamic_label();
-
-        dynasm!(asm; =>probe_lp);
-        dynasm!(asm
-            ; imul rsi, rdx, stride_d
-            ; add rsi, r11              // rsi = &slot[0]
-            ; mov edi, [rsi]            // edi = slot hash
-            ; test edi, edi
-            ; jz =>call_insert          // empty slot (JITDEDUP_EMPTY=0) → new tuple
-            ; cmp edi, eax
-            ; jne =>probe_nx            // hash mismatch → next slot
-        );
-        // Hash match: compare tuple words
-        for col in 0..arity {
-            dynasm!(asm
-                ; mov edi, [rsi + ((1+col)*4) as i32]
-                ; mov r8d, [rbp + head_col_slot(var_count, max_head_arity, col)]
-                ; cmp edi, r8d
-                ; jne =>probe_nx
-            );
-        }
-        // All words match → duplicate, skip
-        dynasm!(asm; jmp =>after_emit);
-
-        dynasm!(asm; =>probe_nx);
-        dynasm!(asm; inc rdx; and rdx, rcx; jmp =>probe_lp);
-
-        // ── call_insert: new tuple found; delegate to packed_try_insert ──
-        // This handles dedup table growth (maybe_grow) and storage insertion
-        // correctly. The inline probe above handled the fast duplicate-skip path;
-        // new tuples always go through Rust so count stays accurate and the table
-        // never fills to 100% occupancy.
-        dynasm!(asm; =>call_insert);
-        load_rule_ctx!(asm, rule_i);
-        dynasm!(asm
-            ; mov rax, [rax + 16i8]
-            ; mov rdi, [rax + hoff]
-            ; lea rsi, [rbp + t0_off]
-            ; mov edx, arity as i32
-        );
-        call_abs!(asm, pti);
-
-        dynasm!(asm; =>after_emit);
-    }
-    Ok(())
-}
+#[path = "asm_codegen_heads.rs"]
+mod heads;
+use heads::emit_heads;
 
 // ─── N-clause recursive scan emission ────────────────────────────────────
 
@@ -1834,18 +1324,7 @@ struct EmitParams<'a> {
     intern_cmp: &'a InternCmp,
 }
 
-/// Emit anti-join probes for all negation clauses of a rule.
-///
-/// For each `not rel(v0, v1, ...)` clause, emits:
-///   1. Load argument variable values into arg registers (esi/edx/ecx via eax).
-///   2. Load the negated relation pointer into rdi via `load_rel_rdi!`.
-///   3. Call `check_not_packed_N(rdi, esi, ...)`.
-///   4. `test eax, eax; jz =>skip_label` — skip if found in the relation.
-///
-/// `num_pos_clauses` = number of regular (positive) body clauses, used to compute
-/// the negation rel index (`rels[num_pos_clauses + neg_i]`).
-///
-/// Only supported in the non-native asm path (i.e. `use_jit_native = false`).
+/// Pass a contiguous tuple to the anti-join helper using three ABI arguments.
 fn emit_not_probes(
     asm: &mut Assembler,
     negations: &[CAggregation],
@@ -1854,61 +1333,24 @@ fn emit_not_probes(
     var_locs: &[VarLoc],
     skip_label: DynamicLabel,
 ) -> Result<(), String> {
-    use crate::eval::jit::packed_helpers::{
-        check_not_packed_1, check_not_packed_2, check_not_packed_3, check_not_packed_4,
-        check_not_packed_5,
-    };
     for (neg_i, neg) in negations.iter().enumerate() {
         let arity = neg.args.len();
-        // Extract var ids (eligibility already checked — all args are Var).
-        let var_ids: Vec<u32> = neg
-            .args
-            .iter()
-            .map(|arg| match arg {
-                CAggArg::Var(id) => Ok(*id),
-                CAggArg::Expr(_) => Err(format!("not-clause '{}' has non-var arg", neg.relation)),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        // Arity is capped at 5: with `rel` in rdi, arities 1-5 fit exactly in the
-        // remaining SysV integer argument registers (rsi, rdx, rcx, r8, r9).
-        // Arity 6+ would need stack-passed arguments, which this emitter does not
-        // implement — see TODO.md for the structural limitation.
-        let check_fn: usize = match arity {
-            1 => check_not_packed_1 as usize,
-            2 => check_not_packed_2 as usize,
-            3 => check_not_packed_3 as usize,
-            4 => check_not_packed_4 as usize,
-            5 => check_not_packed_5 as usize,
-            _ => {
-                return Err(format!(
-                    "not-clause '{}' arity {arity} > 5 not supported by asm backend \
-                     (requires stack-passed arguments beyond the 5 register-passable args)",
-                    neg.relation
-                ));
-            }
-        };
-
-        // Load arg values into argument registers via eax intermediary.
-        // load_rel_rdi! only clobbers rdi, so pre-loading esi/edx/ecx/r8d/r9d is safe.
-        for (i, &var_id) in var_ids.iter().enumerate() {
-            emit_load_var(asm, var_locs, var_id); // → eax
-            match i {
-                0 => dynasm!(asm; mov esi, eax),
-                1 => dynasm!(asm; mov edx, eax),
-                2 => dynasm!(asm; mov ecx, eax),
-                3 => dynasm!(asm; mov r8d, eax),
-                4 => dynasm!(asm; mov r9d, eax),
-                _ => unreachable!(),
-            }
+        let bytes = (arity * 4).next_multiple_of(16) as i32;
+        dynasm!(asm; sub rsp, bytes);
+        for (i, arg) in neg.args.iter().enumerate() {
+            let CAggArg::Var(id) = arg else {
+                return Err("not-clause has non-variable argument".into());
+            };
+            emit_load_var(asm, var_locs, *id);
+            dynasm!(asm; mov [rsp + (i * 4) as i32], eax);
         }
-
-        // Load negated relation pointer into rdi.
         load_rel_rdi!(asm, rule_i, num_pos_clauses + neg_i);
-
-        // Call: returns 1 if NOT found (proceed), 0 if found (skip).
-        call_abs!(asm, check_fn);
-        dynasm!(asm; test eax, eax; jz =>skip_label);
+        dynasm!(asm; mov rsi, rsp; mov edx, arity as i32);
+        call_abs!(
+            asm,
+            crate::eval::jit::packed_helpers::check_not_packed as *const ()
+        );
+        dynasm!(asm; add rsp, bytes; test al, al; jz =>skip_label);
     }
     Ok(())
 }
@@ -1931,248 +1373,6 @@ enum SimdComparand {
     Lit(i32),
 }
 
-/// An AVX2-vectorizable `>` or `<` filter on the free column in an `is_col_value` scan.
-///
-/// The SIMD comparison is `vpcmpgtd ymm2, lhs, rhs` where:
-///   `elements_gt = true`  → `lhs = ymm0 (elements)`, `rhs = ymm1 (comparand)` → element > comparand
-///   `elements_gt = false` → `lhs = ymm1 (comparand)`, `rhs = ymm0 (elements)` → element < comparand
-struct SimdFilter {
-    comparand: SimdComparand,
-    elements_gt: bool,
-    /// Index in `clause.conditions` to skip inside the SIMD element body (already filtered).
-    skip_cond: usize,
-}
-
-/// Try to detect a SIMD-filterable `>` or `<` condition on the free column.
-///
-/// Returns `Some(SimdFilter)` when:
-///   - `clause.args[free_col]` is a fresh variable (being bound by this scan).
-///   - One of `clause.conditions` is `CCondition::If(VarBinVar(Lt|Gt, ...) | VarBinLit(...) | LitBinVar(...))`.
-///   - The comparand is a bound variable on the stack or an i32 literal.
-fn detect_simd_filter(
-    clause: &CClause,
-    free_col: usize,
-    var_locs: &[VarLoc],
-) -> Option<SimdFilter> {
-    // Only applicable when the free column arg is a fresh variable.
-    let free_var = match &clause.args[free_col] {
-        CClauseArg::Var(vid) if clause.fresh_cols.iter().any(|&(c, _)| c == free_col) => *vid,
-        _ => return None,
-    };
-
-    for (idx, cond) in clause.conditions.iter().enumerate() {
-        let CCondition::If(expr) = cond else { continue };
-        let result = match expr {
-            // free_var < v2 → element < bound → elements_gt = false
-            CExpr::VarBinVar(CBinOp::Lt, v1, v2) if *v1 == free_var => {
-                var_loc_stack(var_locs, *v2).map(|s| (SimdComparand::Var(s), false))
-            }
-            // v1 < free_var → free_var > v1 → elements_gt = true
-            CExpr::VarBinVar(CBinOp::Lt, v1, v2) if *v2 == free_var => {
-                var_loc_stack(var_locs, *v1).map(|s| (SimdComparand::Var(s), true))
-            }
-            // free_var > v2 → elements_gt = true
-            CExpr::VarBinVar(CBinOp::Gt, v1, v2) if *v1 == free_var => {
-                var_loc_stack(var_locs, *v2).map(|s| (SimdComparand::Var(s), true))
-            }
-            // v1 > free_var → free_var < v1 → elements_gt = false
-            CExpr::VarBinVar(CBinOp::Gt, v1, v2) if *v2 == free_var => {
-                var_loc_stack(var_locs, *v1).map(|s| (SimdComparand::Var(s), false))
-            }
-            // free_var < n
-            CExpr::VarBinLit(CBinOp::Lt, v, Value::I32(n)) if *v == free_var => {
-                Some((SimdComparand::Lit(*n), false))
-            }
-            // free_var > n
-            CExpr::VarBinLit(CBinOp::Gt, v, Value::I32(n)) if *v == free_var => {
-                Some((SimdComparand::Lit(*n), true))
-            }
-            // n < free_var → free_var > n
-            CExpr::LitBinVar(CBinOp::Lt, Value::I32(n), v) if *v == free_var => {
-                Some((SimdComparand::Lit(*n), true))
-            }
-            // n > free_var → free_var < n
-            CExpr::LitBinVar(CBinOp::Gt, Value::I32(n), v) if *v == free_var => {
-                Some((SimdComparand::Lit(*n), false))
-            }
-            _ => None,
-        };
-        if let Some((comparand, elements_gt)) = result {
-            return Some(SimdFilter {
-                comparand,
-                elements_gt,
-                skip_cond: idx,
-            });
-        }
-    }
-    None
-}
-
-/// Emit an AVX2 SIMD prefix loop for an `is_col_value` contiguous scan.
-///
-/// Entry state: r15 = elem_ptr (u32*), rbx = end_ptr (exclusive).
-/// Processes batches of 8 elements at a time using `vpcmpgtd` to filter.
-/// Falls through to `scalar_hdr` when fewer than 8 elements remain.
-///
-/// Element body: for each passing element, binds the free column variable and
-/// recurses into clause level+1 (or emits heads if at the last clause).
-/// Conditions in `clause.conditions[filter.skip_cond]` are skipped (already filtered).
-#[allow(clippy::too_many_arguments)]
-fn emit_col_value_simd_prefix(
-    asm: &mut Assembler,
-    p: &EmitParams<'_>,
-    level: usize,
-    outer_exit: DynamicLabel,
-    scalar_hdr: DynamicLabel,
-    filter: &SimdFilter,
-) -> Result<(), String> {
-    let clause = &p.clauses[level];
-    let free_col = 1 - clause.bound_cols[0];
-    let mask_slot = simd_mask_slot(p.var_count, p.max_head_arity, p.max_depth);
-    let vals_slot = simd_vals_slot(p.var_count, p.max_head_arity, p.max_depth);
-    let simd_hdr = asm.new_dynamic_label();
-    let simd_elem_hdr = asm.new_dynamic_label();
-    let simd_elem_continue = asm.new_dynamic_label();
-
-    // ── SIMD batch loop ───────────────────────────────────────────────────
-    // Precondition: r15 = elem_ptr, rbx = end_ptr.
-    // Jump to scalar_hdr when fewer than 8 elements remain.
-    dynasm!(asm; =>simd_hdr);
-    dynasm!(asm
-        ; lea rdx, [r15 + 32]         // rdx = r15 + 32 (one past last batch element)
-        ; cmp rdx, rbx
-        ; jg =>scalar_hdr             // fewer than 8 elements → fall to scalar tail
-        ; vmovdqu ymm0, [r15]         // ymm0 = 8 u32 column values
-    );
-    // Broadcast the comparand value into ymm1.
-    // Store comparand to simd_mask_slot temporarily (will be overwritten with the actual mask).
-    // vpbroadcastd with mem32 source avoids the vmovd r32→xmm→ymm sequence.
-    match &filter.comparand {
-        SimdComparand::Var(slot) => dynasm!(asm
-            ; mov eax, [rbp + *slot]
-            ; mov [rbp + mask_slot], eax
-        ),
-        SimdComparand::Lit(n) => dynasm!(asm
-            ; mov eax, DWORD *n
-            ; mov [rbp + mask_slot], eax
-        ),
-    }
-    dynasm!(asm
-        ; vmovdqu ymm0, [r15]                      // load 8 u32 column values
-        ; vpbroadcastd ymm1, [rbp + mask_slot]     // broadcast comparand (32-bit mem source)
-    );
-    // Signed compare: vpcmpgtd sets lane to 0xFFFFFFFF where lhs > rhs, else 0.
-    if filter.elements_gt {
-        dynasm!(asm; vpcmpgtd ymm2, ymm0, ymm1); // element > comparand
-    } else {
-        dynasm!(asm; vpcmpgtd ymm2, ymm1, ymm0); // comparand > element ⟺ element < comparand
-    }
-    // Extract the high bit of each 32-bit float lane as an 8-bit mask.
-    // vmovmskps eax, ymm2 encoded as raw bytes: VEX.256.0F 50 /r
-    //   C4 E1 7C 50 C2  →  vmovmskps eax, ymm2
-    dynasm!(asm; .bytes [0xC4u8, 0xE1, 0x7C, 0x50, 0xC2]);
-    dynasm!(asm
-        ; vmovdqu [rbp + vals_slot], ymm0  // save batch values to stack
-        ; vzeroupper                        // clear YMM upper halves before any Rust calls
-        ; mov [rbp + mask_slot], eax        // overwrite temp comparand with actual mask
-        ; add r15, 32                       // advance elem_ptr to next batch
-    );
-
-    // ── SIMD element body loop ────────────────────────────────────────────
-    // r15 = next-batch ptr (callee-saved, survives Rust calls).
-    // rbx = end_ptr (callee-saved, survives Rust calls).
-    // [rbp + mask_slot]: 8-bit mask of remaining passing elements for this batch.
-    // [rbp + vals_slot]: saved u32 values for this batch.
-    dynasm!(asm; =>simd_elem_hdr);
-    dynasm!(asm
-        ; mov eax, [rbp + mask_slot]
-        ; test eax, eax
-        ; jz =>simd_hdr               // batch exhausted → fetch next
-        ; bsf r10d, eax               // r10d = index of lowest set bit (0–7)
-        ; btr eax, r10d               // clear that bit
-        ; mov [rbp + mask_slot], eax
-        ; lea r9, [rbp + vals_slot]
-        ; mov ecx, [r9 + r10*4]       // ecx = element value at index r10
-    );
-
-    // Bind the free column variable from ecx (fresh → store; bound → compare+skip).
-    emit_bind_col_value(asm, clause, free_col, simd_elem_continue, p.var_locs)?;
-
-    // Emit conditions, skipping the one already handled by SIMD.
-    for (idx, cond) in clause.conditions.iter().enumerate() {
-        if idx == filter.skip_cond {
-            continue;
-        }
-        if let CCondition::If(expr) = cond {
-            emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
-            dynasm!(asm; test eax, eax; jz =>simd_elem_continue);
-        }
-    }
-
-    // Emit level+1 body or (if last clause) rule conditions and heads.
-    if level + 1 == p.clauses.len() {
-        for expr in p.rule_conds {
-            emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
-            dynasm!(asm; test eax, eax; jz =>simd_elem_continue);
-        }
-        emit_not_probes(
-            asm,
-            p.negations,
-            p.clauses.len(),
-            p.rule_i,
-            p.var_locs,
-            simd_elem_continue,
-        )?;
-        emit_heads(
-            asm,
-            p.heads,
-            p.rule_i,
-            p.var_count,
-            p.max_head_arity,
-            p.max_depth,
-            p.pti,
-            p.var_locs,
-            p.use_jit_native,
-            p.rule_head_base,
-            p.jit_rel_data_grow_addr,
-            p.jit_tuple_set_grow_addr,
-            p.intern_cmp,
-        )?;
-    } else {
-        let simd_sub_exhausted = asm.new_dynamic_label();
-        emit_clause_level(asm, p, level + 1, outer_exit, simd_sub_exhausted)?;
-
-        // When the level+1 body exhausts, restore r15/rbx from the slots written
-        // by level+1's entry code (lines that save r15/rbx when level >= 2).
-        // At entry to the element body: r15 = next_batch_ptr, rbx = end_ptr.
-        // Level+1 saves these and simd_sub_exhausted restores them.
-        dynasm!(asm; =>simd_sub_exhausted);
-        let node_slot = level_node_save_slot(level, p.var_count, p.max_head_arity, p.max_depth);
-        let dptr_slot = level_dptr_save_slot(level, p.var_count, p.max_head_arity, p.max_depth);
-        dynasm!(asm
-            ; mov r15, [rbp + node_slot]
-            ; mov rbx, [rbp + dptr_slot]
-        );
-    }
-
-    dynasm!(asm; =>simd_elem_continue);
-    dynasm!(asm; jmp =>simd_elem_hdr);
-
-    Ok(())
-}
-
-/// Emit code for clause `level` and all deeper clauses.
-///
-/// `outer_exit`:    label to jump to when the level-0 loop is completely done.
-/// `when_exhausted`: label to jump to when THIS level's linked-list is exhausted
-///                   (sentinel hit).  For level 0 this equals `outer_exit`.
-///
-/// Control-flow contract:
-///   - Falls through when the level-0 outer loop advances (i.e., after `outer_continue` in
-///     the level-0 case, nothing extra is emitted here — the advance is internal).
-///   - For level >= 1: emits the full inner loop, ending with a jump to `inner_hdr`
-///     on `inner_continue`.  When the sentinel is hit the function jumps to
-///     `when_exhausted` (without fallthrough).
 fn emit_clause_level(
     asm: &mut Assembler,
     p: &EmitParams<'_>,
@@ -2265,14 +1465,14 @@ fn emit_clause_level(
             // Clause0 conditions
             for cond in &clause.conditions {
                 if let CCondition::If(expr) = cond {
-                    emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                    emit_expr(asm, expr, p.var_locs, p.intern_cmp, outer_continue)?;
                     dynasm!(asm; test eax, eax; jz =>outer_continue);
                 }
             }
 
             if p.clauses.len() == 1 {
                 for expr in p.rule_conds {
-                    emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                    emit_expr(asm, expr, p.var_locs, p.intern_cmp, outer_continue)?;
                     dynasm!(asm; test eax, eax; jz =>outer_continue);
                 }
                 emit_not_probes(
@@ -2355,7 +1555,7 @@ fn emit_clause_level(
             // Clause0 conditions
             for cond in &clause.conditions {
                 if let CCondition::If(expr) = cond {
-                    emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                    emit_expr(asm, expr, p.var_locs, p.intern_cmp, outer_continue)?;
                     dynasm!(asm; test eax, eax; jz =>outer_continue);
                 }
             }
@@ -2363,7 +1563,7 @@ fn emit_clause_level(
             if p.clauses.len() == 1 {
                 // 1-clause rule: emit rule conditions and heads here
                 for expr in p.rule_conds {
-                    emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                    emit_expr(asm, expr, p.var_locs, p.intern_cmp, outer_continue)?;
                     dynasm!(asm; test eax, eax; jz =>outer_continue);
                 }
                 emit_not_probes(
@@ -2465,13 +1665,13 @@ fn emit_clause_level(
                 emit_native_edb_full_probe(asm, p, level, clause, when_exhausted)?;
                 for cond in &clause.conditions {
                     if let CCondition::If(expr) = cond {
-                        emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                        emit_expr(asm, expr, p.var_locs, p.intern_cmp, when_exhausted)?;
                         dynasm!(asm; test eax, eax; jz =>when_exhausted);
                     }
                 }
                 if level + 1 == p.clauses.len() {
                     for expr in p.rule_conds {
-                        emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                        emit_expr(asm, expr, p.var_locs, p.intern_cmp, when_exhausted)?;
                         dynasm!(asm; test eax, eax; jz =>when_exhausted);
                     }
                     emit_not_probes(
@@ -2526,13 +1726,13 @@ fn emit_clause_level(
                 // Probe succeeded (emitted inline code). Fall through means found.
                 for cond in &clause.conditions {
                     if let CCondition::If(expr) = cond {
-                        emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                        emit_expr(asm, expr, p.var_locs, p.intern_cmp, when_exhausted)?;
                         dynasm!(asm; test eax, eax; jz =>when_exhausted);
                     }
                 }
                 if level + 1 == p.clauses.len() {
                     for expr in p.rule_conds {
-                        emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                        emit_expr(asm, expr, p.var_locs, p.intern_cmp, when_exhausted)?;
                         dynasm!(asm; test eax, eax; jz =>when_exhausted);
                     }
                     emit_not_probes(
@@ -2591,7 +1791,7 @@ fn emit_clause_level(
             CClauseArg::Expr(expr) => {
                 // Bare literals (I32/Bool/U32/Interned) and general expressions both
                 // go through emit_expr, which handles the literal-immediate cases directly.
-                emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                emit_expr(asm, expr, p.var_locs, p.intern_cmp, when_exhausted)?;
                 dynasm!(asm; mov ecx, eax);
             }
         }
@@ -2813,7 +2013,14 @@ fn emit_clause_level(
 
             // SIMD prefix: emit before scalar tail when a filterable condition exists
             // on the free column.  Falls through to inner_hdr when <8 elements remain.
-            if is_col_value {
+            // The frame has one SIMD scratch area. Restrict vectorization
+            // to the innermost scan so recursive emission cannot overwrite it.
+            // Intern identifiers do not encode the semantic sort order.
+            if is_col_value
+                && level + 1 == p.clauses.len()
+                && p.intern_cmp.vars.is_empty()
+                && std::is_x86_feature_detected!("avx2")
+            {
                 let free_col = 1 - clause.bound_cols[0];
                 if let Some(ref sf) = detect_simd_filter(clause, free_col, p.var_locs) {
                     emit_col_value_simd_prefix(asm, p, level, outer_exit, inner_hdr, sf)?;
@@ -2861,14 +2068,14 @@ fn emit_clause_level(
 
             for cond in &clause.conditions {
                 if let CCondition::If(expr) = cond {
-                    emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                    emit_expr(asm, expr, p.var_locs, p.intern_cmp, inner_continue)?;
                     dynasm!(asm; test eax, eax; jz =>inner_continue);
                 }
             }
 
             if level + 1 == p.clauses.len() {
                 for expr in p.rule_conds {
-                    emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                    emit_expr(asm, expr, p.var_locs, p.intern_cmp, inner_continue)?;
                     dynasm!(asm; test eax, eax; jz =>inner_continue);
                 }
                 emit_not_probes(
@@ -2988,14 +2195,14 @@ fn emit_clause_level(
 
             for cond in &clause.conditions {
                 if let CCondition::If(expr) = cond {
-                    emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                    emit_expr(asm, expr, p.var_locs, p.intern_cmp, inner_continue)?;
                     dynasm!(asm; test eax, eax; jz =>inner_continue);
                 }
             }
 
             if level + 1 == p.clauses.len() {
                 for expr in p.rule_conds {
-                    emit_expr(asm, expr, p.var_locs, p.intern_cmp)?;
+                    emit_expr(asm, expr, p.var_locs, p.intern_cmp, inner_continue)?;
                     dynasm!(asm; test eax, eax; jz =>inner_continue);
                 }
                 emit_not_probes(
@@ -3071,7 +2278,7 @@ fn emit_aggregations(
         match agg.aggregator_name.as_str() {
             "count" => {
                 load_rel_rdi!(asm, rule_i, rel_seq);
-                call_abs!(asm, packed_agg_count as usize);
+                call_abs!(asm, packed_agg_count as *const () as usize);
                 // eax = u32 count; store to var_slot (always emit, count=0 is valid)
                 dynasm!(asm; mov [rbp + var_slot(result_var)], eax);
             }
@@ -3086,9 +2293,9 @@ fn emit_aggregations(
                     .position(|a| matches!(a, CAggArg::Var(v) if *v == bv))
                     .ok_or_else(|| format!("agg '{name}': bound var not found in args"))?;
                 let fn_addr = match name {
-                    "sum" => packed_agg_sum_i32 as usize,
-                    "max" => packed_agg_max_i32 as usize,
-                    "min" => packed_agg_min_i32 as usize,
+                    "sum" => packed_agg_sum_i32 as *const () as usize,
+                    "max" => packed_agg_max_i32 as *const () as usize,
+                    "min" => packed_agg_min_i32 as *const () as usize,
                     _ => unreachable!(),
                 };
                 load_rel_rdi!(asm, rule_i, rel_seq);
@@ -3174,12 +2381,12 @@ fn emit_rule_variant(
     }
 
     if clauses.is_empty() {
+        emit_aggregations(asm, aggs, 0, negations.len(), rule_i, variant_exit)?;
         for expr in rule_conds {
-            emit_expr(asm, expr, &var_locs, intern_cmp)?;
+            emit_expr(asm, expr, &var_locs, intern_cmp, variant_exit)?;
             dynasm!(asm; test eax, eax; jz =>variant_exit);
         }
         emit_not_probes(asm, negations, 0, rule_i, &var_locs, variant_exit)?;
-        emit_aggregations(asm, aggs, 0, negations.len(), rule_i, variant_exit)?;
         emit_heads(
             asm,
             heads,
@@ -3419,6 +2626,9 @@ fn codegen_stratum_asm_inner(
         )?;
     }
 
+    if asm.offset().0 > 512 * 1024 {
+        return Err("stratum too large".into());
+    }
     // advance(ctx) → al
     dynasm!(asm; mov rdi, [rbp + CTX_SLOT]);
     call_abs!(asm, advance_addr);
@@ -3461,6 +2671,9 @@ fn codegen_stratum_asm_inner(
     call_abs!(asm, advance_addr);
     dynasm!(asm; test al, al; jnz =>inner_hdr);
 
+    if asm.offset().0 > 512 * 1024 {
+        return Err("stratum too large".into());
+    }
     // Epilogue
     dynasm!(asm; =>exit_lbl);
     dynasm!(asm
@@ -3545,8 +2758,8 @@ pub fn codegen_stratum_asm_native(
         0, // packed_data_ptr_addr unused in native path
         0, // packed_recent_ptr_addr unused in native path
         true,
-        storage::jit_rel_data_grow as usize,
-        storage::jit_tuple_set_grow as usize,
+        storage::jit_rel_data_grow as *const () as usize,
+        storage::jit_tuple_set_grow as *const () as usize,
         intern_cmps,
     )
 }

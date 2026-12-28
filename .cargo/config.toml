@@ -1,14 +1,6 @@
-# NOTE: deliberately NOT setting [build] target-dir here. A relative
-# target-dir is resolved against the location of whichever config file
-# supplies it, and this file is git-tracked — so once any git worktree is
-# created from a commit that includes a `target-dir = "..."` line here, that
-# worktree's own (closer) copy of this file would win outright and resolve
-# the path against *its own* root, creating a fresh local target/ instead of
-# sharing one. That defeats the point for every future worktree. Run
-# scripts/setup-worktree-target.sh (or .ps1 on Windows) once per worktree to
-# inject an absolute target-dir locally instead — see that script for
-# details. Do not add a static target-dir line back here.
-# Reduce target/ directory bloat
+[build]
+jobs = 2
+
 [profile.dev]
 debug = 1  # 0=none, 1=line tables, 2=full
 

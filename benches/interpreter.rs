@@ -1,7 +1,7 @@
 //! Performance benchmarks: interpreter vs ascent macro (vs JIT when available).
 //!
 //! Run with: cargo bench
-//! Run with JIT: cargo bench --features jit
+//! Run the release performance gate with scripts/check.sh perf
 
 #![allow(clippy::field_reassign_with_default)]
 
@@ -77,7 +77,10 @@ fn bench_transitive_closure(c: &mut Criterion) {
         // NOTE: includes JIT compilation cost on every iteration — JIT cache
         // is per-Engine and each iter creates a fresh one. Numbers reflect
         // "first-run" latency.
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         group.bench_with_input(BenchmarkId::new("jit_run_only", n), &n, |b, &n| {
             let source = tc_source_no_facts();
             let program = prepare_program(&source);
@@ -95,7 +98,10 @@ fn bench_transitive_closure(c: &mut Criterion) {
         });
 
         // JIT hot-cache: pre-compile once, share compiled JIT across iterations.
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         group.bench_with_input(BenchmarkId::new("jit_hot", n), &n, |b, &n| {
             let source = tc_source_no_facts();
             let program = prepare_program(&source);
@@ -108,6 +114,12 @@ fn bench_transitive_closure(c: &mut Criterion) {
                     .unwrap();
             }
             warmup.run().unwrap();
+            assert_eq!(warmup.jit_stats().compiled_strata, 2);
+            warmup.materialize();
+            assert_eq!(
+                warmup.relation("path").unwrap().len(),
+                (n * (n - 1) / 2) as usize
+            );
             let compiled = warmup.share_jit_compiler().unwrap();
             // Hot iterations: reuse compiled JIT
             b.iter(|| {
@@ -191,7 +203,10 @@ fn bench_triangle(c: &mut Criterion) {
         });
 
         // NOTE: includes JIT compilation cost on every iteration (see TC comment).
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         group.bench_with_input(BenchmarkId::new("jit_run_only", n), &n, |b, &n| {
             let source = triangle_source_no_facts();
             let program = prepare_program(&source);
@@ -211,7 +226,10 @@ fn bench_triangle(c: &mut Criterion) {
         });
 
         // JIT hot-cache: pre-compile once, share compiled JIT across iterations.
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         group.bench_with_input(BenchmarkId::new("jit_hot", n), &n, |b, &n| {
             let source = triangle_source_no_facts();
             let program = prepare_program(&source);
@@ -226,6 +244,12 @@ fn bench_triangle(c: &mut Criterion) {
                 }
             }
             warmup.run().unwrap();
+            assert_eq!(warmup.jit_stats().compiled_strata, 1);
+            warmup.materialize();
+            assert_eq!(
+                warmup.relation("triangle").unwrap().len(),
+                (n * (n - 1) * (n - 2) / 6) as usize
+            );
             let compiled = warmup.share_jit_compiler().unwrap();
             // Hot iterations: reuse compiled JIT
             b.iter(|| {
@@ -244,7 +268,10 @@ fn bench_triangle(c: &mut Criterion) {
         });
 
         // Setup-only: Engine::new + insert facts, no run. Subtract from jit_hot to isolate eval cost.
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         group.bench_with_input(BenchmarkId::new("jit_setup_only", n), &n, |b, &n| {
             let source = triangle_source_no_facts();
             let program = prepare_program(&source);
@@ -355,7 +382,10 @@ fn bench_connected_components(c: &mut Criterion) {
         });
 
         // NOTE: includes JIT compilation cost on every iteration (see TC comment).
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         group.bench_with_input(BenchmarkId::new("jit_run_only", n), &n, |b, &n| {
             let source = connected_components_source_no_facts();
             let program = prepare_program(&source);
@@ -379,7 +409,10 @@ fn bench_connected_components(c: &mut Criterion) {
         });
 
         // JIT hot-cache: pre-compile once, share compiled JIT across iterations.
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         group.bench_with_input(BenchmarkId::new("jit_hot", n), &n, |b, &n| {
             let source = connected_components_source_no_facts();
             let program = prepare_program(&source);
@@ -484,7 +517,10 @@ fn bench_fibonacci(c: &mut Criterion) {
         );
 
         // NOTE: includes JIT compilation cost on every iteration (see TC comment).
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         group.bench_with_input(BenchmarkId::new("jit_run_only", limit), &limit, |b, &n| {
             let source = format!(
                 "relation fib(i32, i32);\n\
@@ -502,7 +538,10 @@ fn bench_fibonacci(c: &mut Criterion) {
         });
 
         // JIT hot-cache: pre-compile once, share compiled JIT across iterations.
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         group.bench_with_input(BenchmarkId::new("jit_hot", limit), &limit, |b, &n| {
             let source = format!(
                 "relation fib(i32, i32);\n\
@@ -573,7 +612,10 @@ fn bench_engine_overhead(c: &mut Criterion) {
     });
 
     // Engine::new() + set_jit_compiler (pre-compiled)
-    #[cfg(feature = "jit")]
+    #[cfg(all(
+        feature = "jit-asm",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     group.bench_function("fib20_new_with_jit", |b| {
         let mut warmup = Engine::new(fib20_program.clone());
         warmup.enable_jit().expect("JIT init should succeed");
@@ -615,7 +657,10 @@ fn bench_triangle_large(c: &mut Criterion) {
 
     for &n in &[50usize, 100, 200] {
         // JIT hot-cache: pre-compile once, share compiled JIT across iterations.
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         {
             let source = triangle_source_no_facts();
             let program = prepare_program(&source);
@@ -702,10 +747,9 @@ fn bench_string_triangle(c: &mut Criterion) {
     for &n in &[10, 20] {
         let names = make_names(n);
 
-        group.bench_with_input(BenchmarkId::new("interp_run_only", n), &n, |b, &n| {
+        group.bench_with_input(BenchmarkId::new("interp_run_only", n), &n, |b, &_n| {
             let source = string_triangle_source_no_facts();
             let program = prepare_program(&source);
-            let names = make_names(n);
             b.iter(|| {
                 let mut engine = Engine::new(program.clone());
                 for i in 0..names.len() {
@@ -723,7 +767,10 @@ fn bench_string_triangle(c: &mut Criterion) {
             });
         });
 
-        #[cfg(feature = "jit")]
+        #[cfg(all(
+            feature = "jit-asm",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         group.bench_with_input(BenchmarkId::new("jit_hot", n), &n, |b, &_n| {
             let source = string_triangle_source_no_facts();
             let program = prepare_program(&source);

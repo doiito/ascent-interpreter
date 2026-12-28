@@ -1,12 +1,35 @@
 //! Built-in aggregators for the interpreter.
 //!
 //! Aggregators consume an iterator of bound-variable slices and return
-//! zero or more result tuples. Streaming: no intermediate Vec is needed.
+//! zero or more result tuples. Percentiles require one reference per matching row.
 
 use crate::eval::value::Value;
 
 /// Result of an aggregation: zero or more result tuples.
 pub type AggResult = Vec<Vec<Value>>;
+
+/// The parameter is validated once during rule compilation. Selection uses
+/// Ascent's zero-based floor(n * p / 100) rank, without sorting the whole group.
+pub(super) fn apply_compiled<'a>(
+    agg: &super::compiled::CAggregation,
+    values: impl Iterator<Item = &'a [Value]>,
+) -> AggResult {
+    let Some(p) = agg.percentile else {
+        return apply_aggregator(&agg.aggregator_name, values);
+    };
+    let mut rows: Vec<_> = values.filter_map(|tuple| tuple.first()).collect();
+    let Some(&first) = rows.first() else {
+        return vec![];
+    };
+    if rows.iter().any(|value| first.try_cmp(value).is_none()) {
+        return vec![];
+    }
+    let index = ((rows.len() as f64 * p / 100.0) as usize).min(rows.len() - 1);
+    let (_, value, _) = rows.select_nth_unstable_by(index, |a, b| {
+        a.try_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    vec![vec![(**value).clone()]]
+}
 
 /// Apply a named aggregator to a stream of bound-variable tuples.
 ///
@@ -22,7 +45,6 @@ pub fn apply_aggregator<'a>(name: &str, values: impl Iterator<Item = &'a [Value]
         "count" => agg_count(values),
         "mean" => agg_mean(values),
         "not" => agg_not(values),
-        // TODO: return Result<AggResult, EvalError> to use EvalError::UnknownAggregator
         _ => {
             eprintln!("warning: unknown aggregator '{name}', producing no results");
             vec![]
@@ -93,14 +115,14 @@ fn agg_count(values: impl Iterator<Item = impl Sized>) -> AggResult {
 /// Non-numeric values are counted but contribute zero to the sum.
 fn agg_mean<'a>(values: impl Iterator<Item = &'a [Value]>) -> AggResult {
     let mut count = 0usize;
-    let mut int_sum = 0i64;
+    let mut int_sum = 0i128;
     let mut has_float = false;
     let mut float_sum = 0.0f64;
     for tuple in values {
         count += 1;
         if let Some(val) = tuple.first() {
             if let Some(n) = val.as_i64() {
-                int_sum += n;
+                int_sum += i128::from(n);
                 float_sum += n as f64;
             } else if let Some(f) = val.as_f64() {
                 has_float = true;
@@ -117,8 +139,8 @@ fn agg_mean<'a>(values: impl Iterator<Item = &'a [Value]>) -> AggResult {
         vec![vec![Value::F64(crate::eval::value::OrderedFloat(
             float_sum / count as f64,
         ))]]
-    } else if int_sum % count as i64 == 0 {
-        vec![vec![Value::I64(int_sum / count as i64)]]
+    } else if int_sum % count as i128 == 0 {
+        vec![vec![Value::I64((int_sum / count as i128) as i64)]]
     } else {
         vec![vec![Value::F64(crate::eval::value::OrderedFloat(
             float_sum / count as f64,
@@ -132,121 +154,5 @@ fn agg_not<'a>(mut values: impl Iterator<Item = &'a [Value]>) -> AggResult {
         vec![vec![Value::Unit]]
     } else {
         vec![]
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_min() {
-        let values: Vec<Vec<Value>> = vec![
-            vec![Value::I32(3)],
-            vec![Value::I32(1)],
-            vec![Value::I32(2)],
-        ];
-        let result = agg_min(values.iter().map(|v| v.as_slice()));
-        assert_eq!(result, vec![vec![Value::I32(1)]]);
-    }
-
-    #[test]
-    fn test_min_empty() {
-        let values: Vec<Vec<Value>> = vec![];
-        let result = agg_min(values.iter().map(|v| v.as_slice()));
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_max() {
-        let values: Vec<Vec<Value>> = vec![
-            vec![Value::I32(3)],
-            vec![Value::I32(1)],
-            vec![Value::I32(2)],
-        ];
-        let result = agg_max(values.iter().map(|v| v.as_slice()));
-        assert_eq!(result, vec![vec![Value::I32(3)]]);
-    }
-
-    #[test]
-    fn test_sum() {
-        let values: Vec<Vec<Value>> = vec![
-            vec![Value::I32(1)],
-            vec![Value::I32(2)],
-            vec![Value::I32(3)],
-        ];
-        let result = agg_sum(values.iter().map(|v| v.as_slice()));
-        assert_eq!(result, vec![vec![Value::I32(6)]]);
-    }
-
-    #[test]
-    fn test_count() {
-        let values: Vec<Vec<Value>> = vec![
-            vec![Value::I32(10)],
-            vec![Value::I32(20)],
-            vec![Value::I32(30)],
-        ];
-        let result = agg_count(values.iter().map(|v| v.as_slice()));
-        assert_eq!(result, vec![vec![Value::I64(3)]]);
-    }
-
-    #[test]
-    fn test_count_empty() {
-        let values: Vec<Vec<Value>> = vec![];
-        let result = agg_count(values.iter().map(|v| v.as_slice()));
-        assert_eq!(result, vec![vec![Value::I64(0)]]);
-    }
-
-    #[test]
-    fn test_mean_exact_int() {
-        let values: Vec<Vec<Value>> = vec![
-            vec![Value::I32(2)],
-            vec![Value::I32(4)],
-            vec![Value::I32(6)],
-        ];
-        let result = agg_mean(values.iter().map(|v| v.as_slice()));
-        assert_eq!(result, vec![vec![Value::I64(4)]]);
-    }
-
-    #[test]
-    fn test_mean_inexact_int() {
-        let values: Vec<Vec<Value>> = vec![vec![Value::I32(1)], vec![Value::I32(2)]];
-        let result = agg_mean(values.iter().map(|v| v.as_slice()));
-        assert_eq!(result.len(), 1);
-        if let Value::F64(crate::eval::value::OrderedFloat(v)) = result[0][0] {
-            assert!((v - 1.5).abs() < f64::EPSILON);
-        } else {
-            panic!("expected f64 for inexact integer mean");
-        }
-    }
-
-    #[test]
-    fn test_mean_with_floats() {
-        let values: Vec<Vec<Value>> = vec![
-            vec![Value::I32(2)],
-            vec![Value::F64(crate::eval::value::OrderedFloat(4.0))],
-            vec![Value::I32(6)],
-        ];
-        let result = agg_mean(values.iter().map(|v| v.as_slice()));
-        assert_eq!(result.len(), 1);
-        if let Value::F64(crate::eval::value::OrderedFloat(v)) = result[0][0] {
-            assert!((v - 4.0).abs() < f64::EPSILON);
-        } else {
-            panic!("expected f64 when floats are present");
-        }
-    }
-
-    #[test]
-    fn test_not_empty() {
-        let values: Vec<Vec<Value>> = vec![];
-        let result = agg_not(values.iter().map(|v| v.as_slice()));
-        assert_eq!(result, vec![vec![Value::Unit]]);
-    }
-
-    #[test]
-    fn test_not_nonempty() {
-        let values: Vec<Vec<Value>> = vec![vec![Value::I32(1)]];
-        let result = agg_not(values.iter().map(|v| v.as_slice()));
-        assert!(result.is_empty());
     }
 }

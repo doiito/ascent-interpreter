@@ -152,7 +152,8 @@ x_coords(x) <-- points(?Point(x, _));
 | `max` | `agg m = max(x) in rel(x)` | Maximum value. Empty if no tuples match. |
 | `sum` | `agg s = sum(x) in rel(x)` | Sum of values. Empty if no tuples match. |
 | `count` | `agg c = count() in rel(_)` | Number of matching tuples. Returns 0 for empty. |
-| `mean` | `agg a = mean(x) in rel(x)` | Arithmetic mean (f64). Empty if no tuples match. |
+| `mean` | `agg a = mean(x) in rel(x)` | Exact integer mean as i64, otherwise f64. Empty if no tuples match. |
+| `percentile` | `agg m = (percentile(50.0))(x) in rel(x)` | Select rank `floor(n * p / 100)` with a constant `0 <= p < 100`. Empty groups return no row. |
 | `not` | `!rel(x)` | Succeeds when no tuples match. Used via negation syntax. |
 
 ### Aggregation Examples

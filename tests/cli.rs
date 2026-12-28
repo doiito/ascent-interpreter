@@ -1,0 +1,103 @@
+//! Exercise the shipped binary and check the stdout/stderr contract.
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+fn cli(args: &[&str], input: &str) -> Output {
+    let binary = env!("CARGO_BIN_EXE_ascent-interpreter");
+    #[cfg(target_arch = "aarch64")]
+    let mut cmd = match std::env::var_os("ASCENT_ARM64_RUNNER") {
+        Some(runner) => {
+            let mut cmd = Command::new(runner);
+            cmd.arg(binary);
+            cmd
+        }
+        None => Command::new(binary),
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut cmd = Command::new(binary);
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn usage_errors_are_explicit() {
+    for args in [&["--invalid"][..], &["--max-iterations", "-3"], &["a", "b"]] {
+        let output = cli(args, "");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage:"));
+    }
+}
+
+#[test]
+fn file_and_iteration_limit() {
+    let output = cli(&["examples/paths.dl"], "");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("path (6 tuples)"));
+    assert!(output.stderr.is_empty());
+    let output = cli(&["--max-iterations", "0", "examples/paths.dl"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("iteration limit exceeded"));
+}
+
+#[cfg(all(
+    feature = "jit-asm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn jit_stats_and_repl_rebuild() {
+    let reference = cli(&["examples/paths.dl"], "");
+    let output = cli(&["--jit-stats", "examples/paths.dl"], "");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, reference.stdout);
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostics.contains("cache_hits=") && !diagnostics.contains("compiled=0"),
+        "{diagnostics}"
+    );
+    let repl = cli(
+        &["--jit"],
+        "relation input(i32);\nrelation out(i32);\ninput(1);\nout(x) <-- input(x);\ninput(2);\n:undo\n:jit\n:query out\n:quit\n",
+    );
+    assert!(repl.status.success());
+    assert!(String::from_utf8_lossy(&repl.stdout).contains("out (1 tuple)"));
+    assert!(String::from_utf8_lossy(&repl.stderr).contains("compiled=1"));
+}
+
+#[cfg(not(all(
+    feature = "jit-asm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+#[test]
+fn unavailable_jit_fails_before_running_the_file() {
+    let output = cli(&["--jit", "examples/paths.dl"], "");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("JIT unavailable"));
+}
+
+#[test]
+fn cooperative_timeout_controls_exit_status() {
+    for invalid in ["-1", "18446744073709551616", "NaN"] {
+        assert_eq!(cli(&["--timeout-ms", invalid], "").status.code(), Some(2));
+    }
+    let output = cli(&["--timeout-ms", "0", "examples/paths.dl"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("evaluation timeout"));
+    assert!(
+        cli(&["--timeout-ms", "60000", "examples/paths.dl"], "")
+            .status
+            .success()
+    );
+}

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+
+test_matrix() {
+    local mode=$1
+    shift
+    local log="$CARGO_TARGET_DIR/check-$mode.log"
+    cargo test --color never --locked --offline --workspace "$@" 2>&1 | tee "$log"
+    python3 -B scripts/guard.py "$mode" "$log"
+}
+
+check_local() {
+    python3 -B scripts/guard.py
+    python3 -B -m unittest discover -s scripts/tests
+    cargo fmt --all -- --check
+    cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
+    cargo clippy --locked --offline --workspace --all-targets --no-default-features -- -D warnings
+    for feature in jit specialized; do
+        cargo clippy --locked --offline --workspace --all-targets --no-default-features --features "$feature" -- -D warnings
+    done
+    test_matrix full --all-features
+    test_matrix minimal --no-default-features
+}
+
+case ${1:-local} in
+    local) check_local ;;
+    feature)
+        case ${2:-} in
+            F01) suite=(--test jit --test internal) ;;
+            F02) suite=(--test cli --test incremental) ;;
+            F03) suite=(--test production) ;;
+            F04)
+                python3 -B scripts/guard.py
+                suite=(--test ascent_v081 --test ascent_compat --test comparison --test macro_parity
+                       --test syntax_parity --test engine --test internal --test cli)
+                test_matrix F04-full --all-features "${suite[@]}"
+                test_matrix F04-minimal --no-default-features "${suite[@]}"
+                exit 0
+                ;;
+            *) echo "expected F01, F02, F03 or F04" >&2; exit 2 ;;
+        esac
+        cargo test --locked --offline --all-features "${suite[@]}"
+        ;;
+    verified)
+        check_local
+        cargo build --locked --offline --workspace --release
+        test_matrix full --release --all-features
+        RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --workspace --all-features --no-deps
+        ;;
+    perf)
+        shift
+        python3 -B scripts/performance.py "$@"
+        ;;
+    production)
+        : "${ASCENT_PERF_BASELINE:?set a reviewed, machine-specific performance baseline}"
+        "$0" verified
+        ASCENT_ASAN_LEAKS=1 scripts/check-asan.sh
+        "$0" perf --baseline "$ASCENT_PERF_BASELINE"
+        ;;
+    *) echo "usage: $0 local | feature F01..F04 | verified | perf [--baseline FILE] | production" >&2; exit 2 ;;
+esac

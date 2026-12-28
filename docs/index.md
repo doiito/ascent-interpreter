@@ -19,9 +19,11 @@ features:
     details: First-class lattice relations with Dual type and join semantics for shortest-path and optimization problems.
   - title: Custom Types
     details: Register your own types with manual constructors or automatic serde-based registration.
-  - title: Full Ascent Syntax
-    details: Supports the complete Ascent language — aggregation, negation, disjunction, pattern matching, and generators.
+  - title: Runtime language support
+    details: Use aggregation, negation, disjunction, pattern matching and generators with an optional x86-64 or AArch64 JIT.
 ---
+
+See the [Ascent compatibility matrix](./requirements/ascent-compatibility.md) for tested language features.
 
 ## Quick Example
 
@@ -50,6 +52,7 @@ Or explore interactively in the REPL:
 
 ```
 $ cargo run
+>> relation edge(i32, i32);
 >> edge(1, 2); edge(2, 3); edge(3, 4);
 >> relation path(i32, i32);
 >> path(x, y) <-- edge(x, y);

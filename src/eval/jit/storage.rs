@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Zero-callback JIT storage layer.
 //!
 //! Provides `#[repr(C)]` structs with fixed, asserted offsets that
@@ -339,7 +340,7 @@ impl JitTupleSet {
 
     /// Build a `JitTupleSet` from a flat row-major tuple slice.
     pub fn build(data: &[u32], arity: usize) -> Box<Self> {
-        let n_tuples = if arity == 0 { 0 } else { data.len() / arity };
+        let n_tuples = data.len().checked_div(arity).unwrap_or(0);
         let stride = arity + 1;
 
         let cap = next_pow2_min16((n_tuples * 10 / 7) + 1);
@@ -566,7 +567,7 @@ impl JitRelData {
         build_indices: bool,
         build_tuple_set: bool,
     ) -> Box<Self> {
-        let n_tuples = if arity == 0 { 0 } else { data.len() / arity };
+        let n_tuples = data.len().checked_div(arity).unwrap_or(0);
 
         // ── data array ───────────────────────────────────────────────────
         let data_words = n_tuples * arity.max(1);

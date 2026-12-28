@@ -40,7 +40,10 @@ mod engine;
 pub mod error;
 pub mod expr;
 pub mod intern;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "jit-asm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod jit;
 #[cfg(feature = "specialized")]
 mod jit_index;
@@ -51,13 +54,19 @@ pub mod serde_bridge;
 mod specialized;
 pub mod value;
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "jit-asm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub use engine::SharedJitCompiler;
 pub use engine::{Engine, TypeRegistry, ValueDestructor};
 #[cfg(feature = "method-registry")]
 pub use engine::{MethodImpl, MethodReceiverKind, MethodRegistry};
 pub use error::EvalError;
-#[cfg(all(feature = "jit", feature = "specialized", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "jit-asm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub use jit::JitEngagementStats;
 pub use relation::{Relation, SourceId};
 pub use value::{DynValue, OrderedFloat, Tuple, Value};

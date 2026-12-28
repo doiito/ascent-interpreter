@@ -5,28 +5,96 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: 2
+  CC: gcc-14
+  CXX: g++-14
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.98.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Build
-        run: cargo build --all-targets
-      - name: Test
-        run: cargo test --all-targets
-      - name: Test field-access feature in isolation
-        run: cargo test --all-targets --features field-access
-      - name: Test method-registry feature in isolation
-        run: cargo test --all-targets --features method-registry
+      - name: Select GCC 14 and prefetch locked dependencies
+        run: |
+          if ! command -v gcc-14 || ! command -v g++-14; then
+            sudo apt-get update
+            sudo apt-get install -y gcc-14 g++-14
+          fi
+          gcc-14 -dumpfullversion
+          g++-14 -dumpfullversion
+          echo "CARGO_TARGET_${HOST_ARCH^^}_UNKNOWN_LINUX_GNU_LINKER=gcc-14" >> "$GITHUB_ENV"
+          cargo fetch --locked
+        env:
+          HOST_ARCH: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }}
+      - name: Source policy and gate tests
+        run: |
+          python3 -B scripts/guard.py
+          python3 -B -m unittest discover -s scripts/tests
+          cargo fmt --all -- --check
+      - name: Lint both configurations
+        run: |
+          cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+          cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings
+          for feature in jit specialized; do
+            cargo clippy --locked --offline --all-targets --no-default-features --features "$feature" -- -D warnings
+          done
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --all-features --no-deps
+      - name: Test debug, release and interpreter builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --offline --all-features 2>&1 | tee target/full.log
+          python3 -B scripts/guard.py full target/full.log
+          cargo test --locked --offline --no-default-features 2>&1 | tee target/minimal.log
+          python3 -B scripts/guard.py minimal target/minimal.log
+          cargo test --locked --offline --release --all-features 2>&1 | tee target/release.log
+          python3 -B scripts/guard.py full target/release.log
+      - name: Check default and optional features
+        run: |
+          cargo build --release --locked --offline
+          cargo test --locked --offline
+          cargo test --locked --offline --features field-access
+          cargo test --locked --offline --features method-registry
+      - name: Measure native performance
+        run: python3 -B scripts/performance.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-${{ matrix.runner }}
+          path: |
+            target/*.log
+            target/performance*.json
+            target/criterion/**/new/*.json
+
+  sanitizer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Check host memory access and leaks
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          RUSTFLAGS: -Zsanitizer=address
+          CC: gcc
+          CXX: g++
+        run: |
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu --all-features \
+            --test internal --test jit --test production --test ascent_v081 -- --test-threads=1

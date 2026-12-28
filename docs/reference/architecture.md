@@ -11,19 +11,19 @@ The codebase is a single Rust crate with modules (previously separate sub-crates
 | `syntax` | Parser (syn-based) and desugaring passes |
 | `ir` | Intermediate representation, lowered from AST |
 | `eval` | Semi-naive evaluation engine with expression evaluator |
-| `eval::jit` | x86-64 asm JIT compiler (behind the `jit-asm` feature) |
+| `eval::jit` | x86-64 and AArch64 asm JIT compiler (behind the `jit-asm` feature) |
 | `main` | CLI binary (REPL and file execution) |
 
 ### Feature Flags
 
 | Feature | Description |
 |---------|-------------|
-| `jit-asm` | x86-64 asm JIT compiler via `dynasmrt` (implies `jit` and `specialized`). **Default.** |
+| `jit-asm` | x86-64 and AArch64 asm JIT compiler via `dynasmrt` (implies `jit` and `specialized`). **Default.** |
 | `specialized` | Packed u32 storage for arity-specialized relations |
 | `jit` | Low-level JIT plumbing (not useful on its own) |
 | `serde` | Serde-based custom type registration |
 
-The `jit-asm` feature is gated at compile time to `target_arch = "x86_64"`. On other architectures (e.g., aarch64 / Apple Silicon) the feature compiles but JIT code is excluded — `enable_jit()` is not available, and all rules run through the interpreter.
+The `jit-asm` feature exposes `enable_jit()` on x86-64 and AArch64. Other architectures use the interpreter.
 
 ### Dependencies
 
@@ -230,7 +230,7 @@ Integer literals without a suffix default to `i32`, matching Rust convention.
 
 ## JIT Compilation
 
-The `jit-asm` feature enables a native x86-64 JIT compiler that generates machine code for eligible stratum functions using [dynasmrt](https://docs.rs/dynasmrt).
+The `jit-asm` feature enables a native x86-64 and AArch64 JIT compiler that generates machine code for eligible stratum functions using [dynasmrt](https://docs.rs/dynasmrt).
 
 ### Architecture
 
@@ -242,25 +242,31 @@ Key components:
 |-----------|------|
 | `eval::jit::asm_codegen` | x86-64 code emitter via dynasmrt |
 | `eval::jit::storage` | `JitRelData` — packed tuple storage with incremental indices |
-| `eval::jit::rel_index` | `RelIndex` — incrementally-insertable FxHash column index |
-| `eval::jit::layout` | `PackedStorage` — arity-specialized flat tuple layout |
+| `eval::jit::plan` | Packed eligibility, expression lowering, cache identity and merge detection |
+| `eval::jit::arm64` | AAPCS64 frame, packed index lookups and per-round output buffers |
+| `eval::jit::arm64::emit` | AArch64 code emitter via dynasmrt |
+| `eval::jit::layout` | Compile-time size and alignment checks |
 | `eval::jit::packed_helpers` | Runtime callbacks from generated code back into Rust |
 
 ### What the JIT compiles
 
 The asm backend handles:
-- Multi-clause rules (via recursive `emit_clause_level`)
+- Multi-clause rules with up to four positive clauses
 - Conditions and head expressions
 - Arithmetic operators: `+`, `-`, `*`, `/`, `%`, bit ops, `Div`, `Rem`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, boolean literals
 - Aggregation: `count`, `sum`, `min`, `max`
-- Negation (anti-join)
+- Negation with up to eight bound columns
 
-Rules that involve features the asm backend does not yet support fall back to the interpreter. The fallback is automatic — no code changes are needed.
+Both backends guard signed division, remainder and shift counts. Short-circuit conditions skip unused operands. Arithmetic that fails a checked operation skips that result. Unsupported types and shapes are rejected before native execution.
 
-### Cranelift removal
+The shared planner validates column types, expression types, bindings, interned tables and rule structure. Each compiler admits up to 256 stratum entries by default. A full cache continues to serve existing entries. New shapes fall back. Per-engine statistics track execution and rejection reasons for the latest run.
 
-Cranelift was the first JIT backend and has been fully removed. The asm backend (Stage 4) is the sole JIT execution path. All Cranelift references in comments are historical.
+On AArch64, x19 holds the invocation, x20 addresses the bindings, x21 through x24 hold scan cursors, and x25 and x26 track the output batch. The emitter publishes each complete record into a 256-word buffer. Flushing deduplicates staged tuples. The round boundary commits rows to packed storage after input cursors expire. x86-64 has direct projections and an AVX2 filtering path on supported CPUs.
+
+### Incremental evaluation
+
+Monotone additions use delta propagation. Retractions, negation and aggregates can invalidate prior outputs. The engine finds all writers of the affected relations, clears stale outputs, invalidates packed indices and rescans affected strata. Separate external input relations from derived relations so that rebuilding a derived relation never discards external facts.
 
 ### Performance
 
-At small working-set sizes (n=20), eval-only time is within ~1.2–1.3× of `ascent_macro` (LLVM-compiled). The gap is primarily cache-miss overhead in the JIT's data structures vs LLVM's optimized layout. For larger working sets, the JIT still wins over the interpreter but the ratio vs `ascent_macro` widens.
+Run `scripts/check.sh perf` for transitive closure and triangle detection. The report compares pre-parsed interpretation, cold JIT, shared JIT and the Ascent macro on the same host. Use [release checks](../requirements/release.md) for baseline comparison and acceptance criteria.

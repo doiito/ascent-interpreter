@@ -1,7 +1,10 @@
 //! Compare JIT output against ascent_macro output (LLVM-compiled ground truth).
 //! Catches bugs where both JIT and interpreter agree but are both wrong.
 
-#![cfg(feature = "jit")]
+#![cfg(all(
+    feature = "jit-asm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 use ascent_interpreter::eval::Engine;
 use ascent_interpreter::eval::value::Value;

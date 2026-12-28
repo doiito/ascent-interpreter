@@ -1,0 +1,140 @@
+"""Verify source policy, requirements traceability, and actual test coverage."""
+from pathlib import Path
+import re
+import sys
+import tomllib
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def inventory():
+    targets = {}
+    for line in Path("scripts/targets.tsv").read_text().splitlines():
+        suite, full, minimal = line.split()
+        require(suite not in targets and int(full) >= int(minimal) >= 0 and int(full) > 0,
+                f"invalid inventory for {suite}")
+        targets[suite] = (int(full), int(minimal))
+    require(targets.keys() == {p.stem for p in Path("tests").glob("*.rs")}, "update scripts/targets.tsv")
+    return targets
+
+
+def check_reference_versions(cargo, lock):
+    refs = {"ascent": "0.8.1", "ascent_base": "0.8.1", "ascent_macro": "0.8.1",
+            "dynasm": "5.1.0", "dynasmrt": "5.1.0"}
+    require(cargo["dev-dependencies"]["ascent"] == "=" + refs["ascent"]
+            and cargo["dependencies"]["dynasmrt"]["version"] == "=" + refs["dynasmrt"],
+            "review reference versions and update compatibility evidence")
+    for name, version in refs.items():
+        versions = [pkg["version"] for pkg in lock["package"] if pkg["name"] == name]
+        require(versions == [version], f"unexpected lockfile versions for {name}: {versions}")
+
+
+def matrix_evidence(targets, matrix=None):
+    if matrix is None:
+        matrix = Path("docs/requirements/ascent-compatibility.md").read_text()
+    require("Ascent 0.8.1" in matrix, "missing compatibility version")
+    requirements = {}
+    for line in Path("docs/requirements/requirements.md").read_text().splitlines():
+        if line.startswith("| F"):
+            key, positive, negative, suite = [s.strip() for s in line.strip("|").split("|")]
+            require(key not in requirements and re.fullmatch(r"F\d+-\d+", key)
+                    and positive and negative and suite in targets, f"invalid requirement {key}")
+            requirements[key] = suite
+    expected = {f"F{feature:02}-{n:02}" for feature, count in enumerate((5, 3, 3, 12), 1)
+                for n in range(1, count + 1)}
+    require(requirements.keys() == expected, "incomplete requirements coverage")
+    covered, planned, evidence = set(), set(), set()
+    for line in matrix.splitlines():
+        if not line.startswith("| F"):
+            continue
+        fields = [s.strip() for s in line.strip("|").split("|")]
+        require(len(fields) == 5 and all(fields), f"incomplete matrix row: {line}")
+        key, capability, status, test, _ = fields
+        if key.startswith("F05-"):
+            require(key not in planned and capability in {"P1", "P2"}, f"invalid backlog row: {key}")
+            planned.add(key)
+            continue
+        require(key.startswith("F04-") and key in requirements and key not in covered
+                and status in {"已验证", "部分"}, f"invalid compatibility row: {key}")
+        suite = requirements[key]
+        code = Path(f"tests/{suite}.rs").read_text()
+        require(re.fullmatch(r"\w+", test) and re.search(rf"(?m)^fn {test}\(", code)
+                and (suite, test) not in evidence, f"invalid test evidence: {key} {suite}/{test}")
+        covered.add(key)
+        evidence.add((suite, test))
+    require(covered == {key for key in expected if key.startswith("F04-")}
+            and planned == {f"F05-{n:02}" for n in range(1, 7)}, "missing compatibility or roadmap row")
+    require(("internal", "native_iteration_timeout_stops_even_initial_advance") in evidence,
+            "missing native timeout coverage")
+    return evidence
+
+
+def check_sources(targets):
+    exceptions = {"src/eval/" + path + ".rs" for path in (
+        "jit/arm64_emit", "jit/asm_codegen", "jit/packed_helpers", "jit/storage",
+        "jit/x64", "engine_stage4", "jit_index", "specialized")}
+    for root in ("src", "tests", "benches", "fuzz/fuzz_targets"):
+        for path in Path(root).rglob("*.rs"):
+            text = path.read_text()
+            require(len(text.splitlines()) < 3000, f"{path} exceeds the size limit")
+            if root == "tests":
+                require(not re.search(r"#\s*\[\s*ignore\b", text), f"ignored test in {path}")
+            else:
+                require(not re.search(r"#\s*\[\s*(?:test\b|cfg[^\]]*\btest\b)", text),
+                        f"move tests in {path} to tests/")
+            if re.search(r"allow\s*\([^)]*\bunsafe_code\b", text):
+                require(str(path) in exceptions, f"unreviewed unsafe exception in {path}")
+    require("#![deny(unsafe_code)]" in Path("src/lib.rs").read_text(), "missing crate unsafe policy")
+    require("#![forbid(unsafe_code)]" in Path("src/eval/jit/plan.rs").read_text(), "unsafe planner")
+    cargo = tomllib.loads(Path("Cargo.toml").read_text())
+    rust = tomllib.loads(Path("rust-toolchain.toml").read_text())
+    require(cargo["package"]["rust-version"] == rust["toolchain"]["channel"] == "1.98.1"
+            and cargo["package"]["edition"] == "2024" and cargo["workspace"]["resolver"] == "3",
+            "toolchain and workspace policy diverged")
+    check_reference_versions(cargo, tomllib.loads(Path("Cargo.lock").read_text()))
+    matrix_evidence(targets)
+
+
+def check_output(targets, log, minimal, evidence=()):
+    passed = set()
+    actual = {}
+    current = None
+    for line in Path(log).read_text().splitlines():
+        match = re.search(r"Running tests/([^/ ]+)\.rs ", line)
+        if match:
+            current = match[1]
+        if current and (test := re.fullmatch(r"test (\w+) \.\.\. ok", line)):
+            passed.add((current, test[1]))
+        if line.startswith("test result:"):
+            summary = re.match(r"test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;", line)
+            require(summary, f"failure or skipped tests in {log}: {line}")
+            if current:
+                require(current not in actual, f"duplicate suite {current}")
+                actual[current] = int(summary[1])
+                current = None
+    expected = {name: counts[int(minimal)] for name, counts in targets.items()}
+    require(actual == expected, f"invalid test inventory in {log}: {actual.items() ^ expected.items()}")
+    required = {(suite, test) for suite, test in evidence if expected.get(suite, 0)}
+    if minimal:
+        # Only the native timer test is cfg-gated in the mixed internal suite.
+        required.discard(("internal", "native_iteration_timeout_stops_even_initial_advance"))
+    missing = required - passed
+    require(not missing, f"missing passing compatibility evidence: {missing}")
+    print(f"Verified {sum(actual.values())} integration tests in {len(actual)} suites")
+
+
+if __name__ == "__main__":
+    suites = inventory()
+    if len(sys.argv) == 1:
+        check_sources(suites)
+    elif len(sys.argv) == 3 and sys.argv[1] in ("full", "minimal", "F04-full", "F04-minimal"):
+        evidence = matrix_evidence(suites)
+        if sys.argv[1].startswith("F04-"):
+            selected = {suite for suite, _ in evidence} | {"syntax_parity", "cli"}
+            suites = {name: counts for name, counts in suites.items() if name in selected}
+        check_output(suites, sys.argv[2], sys.argv[1].endswith("minimal"), evidence)
+    else:
+        raise SystemExit("usage: guard.py [full|minimal|F04-full|F04-minimal LOG]")

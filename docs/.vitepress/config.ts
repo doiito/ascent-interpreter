@@ -3,6 +3,7 @@ import { withMermaid } from "vitepress-plugin-mermaid";
 
 export default withMermaid(
   defineConfig({
+    base: "/ascent-interpreter/",
     title: "Ascent Interpreter",
     description: "Interpreter for Ascent Datalog programs",
     themeConfig: {
@@ -25,13 +26,16 @@ export default withMermaid(
             { text: "Syntax", link: "/reference/syntax" },
             { text: "Types & Aggregators", link: "/reference/types" },
             { text: "Architecture", link: "/reference/architecture" },
+            { text: "Compatibility", link: "/requirements/ascent-compatibility" },
+            { text: "Requirements", link: "/requirements/requirements" },
+            { text: "Release checks", link: "/requirements/release" },
           ],
         },
       ],
       socialLinks: [
         {
           icon: "github",
-          link: "https://github.com/s-arash/ascent",
+          link: "https://github.com/doiito/ascent-interpreter",
         },
       ],
     },

@@ -1,10 +1,11 @@
+#![allow(unsafe_code)]
 //! Typed helpers for the packed u32 JIT compiler.
 //!
 //! Only available when both `jit` and `specialized` features are enabled.
 //!
 //! These work directly on PackedStorage's `packed_data: Vec<u32>` buffer,
 //! bypassing the Value enum entirely. All bindings are flat `u32` arrays.
-//! This eliminates Value cloning, Option<Value> overhead, and enum dispatch.
+//! This eliminates Value cloning, `Option<Value>` overhead, and enum dispatch.
 
 use crate::eval::jit::storage::{self, JitRelData};
 use crate::eval::jit_index::{JitDedupHandle, JitLookupHandle};
@@ -157,91 +158,19 @@ pub unsafe extern "C" fn packed_lookup(
 
 // ─── Anti-join (negation) probes ─────────────────────────────────────
 
-/// Returns 1 if `rel` does NOT contain the 1-tuple `(v0)`, 0 if it does.
-///
-/// Called from JIT-generated negation probes: `not r(x)`.
-///
 /// # Safety
-/// `rel` must point to a valid PackedStorage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn check_not_packed_1(rel: *const PackedStorage, v0: u32) -> u8 {
-    let rel = unsafe { &*rel };
-    !rel.contains_packed_raw(&[v0]) as u8
-}
-
-/// Returns 1 if `rel` does NOT contain the 2-tuple `(v0, v1)`, 0 if it does.
-///
-/// # Safety
-/// `rel` must point to a valid PackedStorage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn check_not_packed_2(rel: *const PackedStorage, v0: u32, v1: u32) -> u8 {
-    let rel = unsafe { &*rel };
-    !rel.contains_packed_raw(&[v0, v1]) as u8
-}
-
-/// Returns 1 if `rel` does NOT contain the 3-tuple `(v0, v1, v2)`, 0 if it does.
-///
-/// # Safety
-/// `rel` must point to a valid PackedStorage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn check_not_packed_3(
+/// The relation and the complete tuple must remain valid during the probe.
+pub unsafe extern "C" fn check_not_packed(
     rel: *const PackedStorage,
-    v0: u32,
-    v1: u32,
-    v2: u32,
+    tuple: *const u32,
+    arity: usize,
 ) -> u8 {
     let rel = unsafe { &*rel };
-    !rel.contains_packed_raw(&[v0, v1, v2]) as u8
+    let tuple = unsafe { std::slice::from_raw_parts(tuple, arity) };
+    u8::from(!rel.contains_packed_raw(tuple))
 }
 
-/// Returns 1 if `rel` does NOT contain the 4-tuple `(v0, v1, v2, v3)`, 0 if it does.
-///
-/// Arity 4 is the last arity that fits entirely in SysV integer argument
-/// registers alongside `rel` (rdi, rsi, rdx, rcx, r8 — 5 of the 6 available).
-///
-/// # Safety
-/// `rel` must point to a valid PackedStorage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn check_not_packed_4(
-    rel: *const PackedStorage,
-    v0: u32,
-    v1: u32,
-    v2: u32,
-    v3: u32,
-) -> u8 {
-    let rel = unsafe { &*rel };
-    !rel.contains_packed_raw(&[v0, v1, v2, v3]) as u8
-}
-
-/// Returns 1 if `rel` does NOT contain the 5-tuple `(v0, v1, v2, v3, v4)`, 0 if it does.
-///
-/// Arity 5 is the largest arity supported by the asm backend's negation probe:
-/// with `rel` in rdi, the five values exactly fill the remaining SysV integer
-/// argument registers (rsi, rdx, rcx, r8, r9). Arity 6+ would need
-/// stack-passed arguments, which `emit_not_probes` does not currently emit —
-/// see the `arity > 5` rejection in `emit_not_probes` and
-/// `packed_eligible_reason_inner` in `mod.rs`, and TODO.md.
-///
-/// # Safety
-/// `rel` must point to a valid PackedStorage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn check_not_packed_5(
-    rel: *const PackedStorage,
-    v0: u32,
-    v1: u32,
-    v2: u32,
-    v3: u32,
-    v4: u32,
-) -> u8 {
-    let rel = unsafe { &*rel };
-    !rel.contains_packed_raw(&[v0, v1, v2, v3, v4]) as u8
-}
-
-// ─── Aggregation helpers ──────────────────────────────────────────────────
-
-/// Sentinel returned by sum/min/max helpers when the relation is empty.
 pub const AGG_EMPTY: i64 = i64::MIN;
-
 /// Returns the total tuple count of `rel` (full relation, never empty).
 ///
 /// # Safety
@@ -616,6 +545,7 @@ pub struct StratumStage4Ctx {
     /// Total number of entries in `jit_rel_ptrs` / `jit_rel_specs`.
     pub total_jit_rels: u32,
     pub _pad5: u32,
+    pub iterations: super::Iterations,
 }
 
 // SAFETY: StratumStage4Ctx contains raw pointers that are owned (not aliased) and only
@@ -768,6 +698,7 @@ pub struct StratumStage4NativeCtx {
     /// Parallel to head_rels: tells `jit_advance_native` which `PackedStorage`
     /// maps to each head slot so `head_rels[i]` can be refreshed.
     pub head_specs: *const NativeHeadSpec,
+    pub iterations: super::Iterations,
 }
 
 // SAFETY: StratumStage4NativeCtx contains raw pointers that are owned (not aliased)
@@ -873,7 +804,7 @@ pub unsafe extern "C" fn jit_advance_native(ctx: *mut StratumStage4NativeCtx) ->
         }
     }
 
-    u8::from(changed)
+    u8::from(ctx.iterations.advance(changed))
 }
 
 /// Advance all packed relations and refresh all JIT lookup handles.
@@ -892,7 +823,7 @@ pub unsafe extern "C" fn jit_stratum_advance_s4(ctx: *mut StratumStage4Ctx) -> u
 }
 
 unsafe fn jit_stratum_advance_s4_inner(ctx: *mut StratumStage4Ctx) -> u8 {
-    let ctx = unsafe { &*ctx };
+    let ctx = unsafe { &mut *ctx };
     // Stage 4 uses advance_jit() which skips recent_col_indices rebuild.
     // recent_col_indices is interpreter-only; Stage 4 uses jit_recent_indices instead.
     let mut changed = false;
@@ -904,7 +835,7 @@ unsafe fn jit_stratum_advance_s4_inner(ctx: *mut StratumStage4Ctx) -> u8 {
             changed = true;
         }
     }
-    let changed = changed as u8;
+    let changed = u8::from(ctx.iterations.advance(changed));
     // Refresh handles — advance_jit() rebuilt jit_indices / jit_recent_indices; copy fresh pointers.
     for i in 0..ctx.total_handles as usize {
         let spec = unsafe { &*ctx.lookup_specs.add(i) };

@@ -10,7 +10,7 @@
 
 #![allow(dead_code)]
 
-use std::alloc::{alloc_zeroed, dealloc, realloc, Layout};
+use std::alloc::{Layout, alloc_zeroed, dealloc, realloc};
 use std::ptr;
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -355,8 +355,6 @@ const _: () = {
     assert!(size_of::<RelIndex>() == 16);
 };
 
-// ─── Tests ──────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,7 +369,9 @@ mod tests {
         let (ptr, count) = idx.probe(10);
         assert!(!ptr.is_null());
         assert_eq!(count, 2);
-        let vals: Vec<u32> = (0..count).map(|i| unsafe { *ptr.add(i as usize) }).collect();
+        let vals: Vec<u32> = (0..count)
+            .map(|i| unsafe { *ptr.add(i as usize) })
+            .collect();
         assert_eq!(vals, vec![100, 200]);
 
         let (ptr, count) = idx.probe(20);
@@ -416,7 +416,9 @@ mod tests {
         let (ptr, count) = idx.probe(1);
         assert!(!ptr.is_null());
         assert_eq!(count, 20);
-        let vals: Vec<u32> = (0..count).map(|i| unsafe { *ptr.add(i as usize) }).collect();
+        let vals: Vec<u32> = (0..count)
+            .map(|i| unsafe { *ptr.add(i as usize) })
+            .collect();
         let expected: Vec<u32> = (0..20).collect();
         assert_eq!(vals, expected);
     }
@@ -429,12 +431,16 @@ mod tests {
 
         let (ptr, count) = idx.probe(5);
         assert_eq!(count, 2);
-        let vals: Vec<u32> = (0..count).map(|i| unsafe { *ptr.add(i as usize) }).collect();
+        let vals: Vec<u32> = (0..count)
+            .map(|i| unsafe { *ptr.add(i as usize) })
+            .collect();
         assert_eq!(vals, vec![50, 51]);
 
         let (ptr, count) = idx.probe(10);
         assert_eq!(count, 2);
-        let vals: Vec<u32> = (0..count).map(|i| unsafe { *ptr.add(i as usize) }).collect();
+        let vals: Vec<u32> = (0..count)
+            .map(|i| unsafe { *ptr.add(i as usize) })
+            .collect();
         assert_eq!(vals, vec![100, 101]);
 
         let (ptr, count) = idx.probe(15);

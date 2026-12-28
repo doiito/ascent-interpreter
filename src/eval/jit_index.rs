@@ -1,4 +1,4 @@
-#![allow(clippy::items_after_test_module)]
+#![allow(unsafe_code)]
 //! Open-addressed hash index for inline JIT probing.
 //!
 //! Provides a C-visible hash table layout (`JitHashIndex`) that JIT-generated
@@ -80,8 +80,8 @@ pub struct JitHashIndex {
     pub values_ptr: *const u32,
     pub mask: u32,
     pub len: u32,
-    entries: Vec<JitIndexEntry>,
-    values: Vec<u32>,
+    pub(crate) entries: Vec<JitIndexEntry>,
+    pub(crate) values: Vec<u32>,
     /// Whether this index uses contiguous per-key storage (vs linked-list).
     pub is_contiguous: bool,
 }
@@ -125,7 +125,7 @@ impl Clone for JitHashIndex {
 
 /// Knuth multiplicative hash for u32 keys.
 #[inline]
-fn knuth_hash(key: u32) -> usize {
+pub(crate) fn knuth_hash(key: u32) -> usize {
     let h = (key as u64).wrapping_mul(2_654_435_761);
     h as usize
 }
@@ -546,173 +546,6 @@ impl JitLookupHandle {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Walk a linked-list chain starting at `head` in `values`, collecting tuple indices.
-    fn walk_chain(values: *const u32, head: u32) -> Vec<u32> {
-        let mut result = Vec::new();
-        let mut cur = head;
-        while cur != SENTINEL {
-            let tuple_idx = unsafe { *values.add(cur as usize * 2) };
-            let next = unsafe { *values.add(cur as usize * 2 + 1) };
-            result.push(tuple_idx);
-            cur = next;
-        }
-        result
-    }
-
-    #[test]
-    fn test_build_and_probe() {
-        let pairs = vec![(1u32, 0u32), (2u32, 1u32), (1u32, 2u32), (3u32, 3u32)];
-        let idx = JitHashIndex::build(&pairs);
-
-        // Probe key=1 manually
-        let cap = (idx.mask as usize) + 1;
-        let hash = knuth_hash(1);
-        let mut slot = hash & (idx.mask as usize);
-        loop {
-            let entry = unsafe { &*idx.entries_ptr.add(slot) };
-            if entry.key == EMPTY_KEY {
-                panic!("key 1 not found");
-            }
-            if entry.key == 1 {
-                let mut found = walk_chain(idx.values_ptr, entry.head);
-                found.sort();
-                assert_eq!(found, [0, 2]);
-                break;
-            }
-            slot = (slot + 1) & (cap - 1);
-        }
-    }
-
-    #[test]
-    fn test_empty() {
-        let idx = JitHashIndex::empty();
-        let entry = unsafe { &*idx.entries_ptr };
-        assert_eq!(entry.key, EMPTY_KEY);
-    }
-
-    #[test]
-    fn test_insert_incremental() {
-        let mut idx = JitHashIndex::empty();
-        idx.insert(1, 0);
-        idx.insert(2, 1);
-        idx.insert(1, 2);
-        idx.insert(3, 3);
-
-        let cap = (idx.mask as usize) + 1;
-        let hash = knuth_hash(1);
-        let mut slot = hash & (idx.mask as usize);
-        loop {
-            let entry = unsafe { &*idx.entries_ptr.add(slot) };
-            if entry.key == EMPTY_KEY {
-                panic!("key 1 not found after incremental insert");
-            }
-            if entry.key == 1 {
-                let mut found = walk_chain(idx.values_ptr, entry.head);
-                found.sort();
-                assert_eq!(found, [0, 2]);
-                break;
-            }
-            slot = (slot + 1) & (cap - 1);
-        }
-    }
-
-    #[test]
-    fn test_clear_for_rebuild() {
-        let mut idx = JitHashIndex::build(&[(1, 0), (2, 1)]);
-        idx.clear_for_rebuild();
-        assert_eq!(idx.len, 0);
-        assert_eq!(idx.values.len(), 0);
-        // All entries should be empty.
-        for e in &idx.entries {
-            assert_eq!(e.key, EMPTY_KEY);
-            assert_eq!(e.head, SENTINEL);
-        }
-    }
-
-    #[test]
-    fn test_overflow_key() {
-        // EMPTY_KEY = 0xFFFFFFFF = i32 value -1 should be stored in overflow slot.
-        let pairs = vec![(EMPTY_KEY, 7u32), (1u32, 0u32), (EMPTY_KEY, 8u32)];
-        let idx = JitHashIndex::build(&pairs);
-        let cap = (idx.mask as usize) + 1;
-        let ovf = unsafe { &*idx.entries_ptr.add(cap) };
-        assert_eq!(ovf.key, EMPTY_KEY);
-        let mut found = walk_chain(idx.values_ptr, ovf.head);
-        found.sort();
-        assert_eq!(found, [7, 8]);
-    }
-
-    #[test]
-    fn test_build_matches_incremental() {
-        let pairs: Vec<(u32, u32)> = vec![(5, 0), (3, 1), (5, 2), (7, 3), (3, 4)];
-
-        let built = JitHashIndex::build(&pairs);
-        let mut incremental = JitHashIndex::empty();
-        for &(k, v) in &pairs {
-            incremental.insert(k, v);
-        }
-
-        // Both should have same unique key count.
-        assert_eq!(built.len, incremental.len);
-
-        // For each unique key, the sets of tuple indices should match.
-        let unique_keys: std::collections::BTreeSet<u32> = pairs.iter().map(|&(k, _)| k).collect();
-        for key in unique_keys {
-            let find_in = |idx: &JitHashIndex| {
-                let cap = (idx.mask as usize) + 1;
-                let hash = knuth_hash(key);
-                let mut slot = hash & (idx.mask as usize);
-                loop {
-                    let entry = unsafe { &*idx.entries_ptr.add(slot) };
-                    if entry.key == EMPTY_KEY {
-                        return vec![];
-                    }
-                    if entry.key == key {
-                        return walk_chain(idx.values_ptr, entry.head);
-                    }
-                    slot = (slot + 1) & (cap - 1);
-                }
-            };
-            let mut b = find_in(&built);
-            let mut i = find_in(&incremental);
-            b.sort();
-            i.sort();
-            assert_eq!(b, i, "mismatch for key {key}");
-        }
-    }
-
-    #[test]
-    fn test_rehash_on_insert() {
-        // Insert enough unique keys to trigger rehash.
-        let mut idx = JitHashIndex::empty();
-        for i in 0..32u32 {
-            idx.insert(i, i * 10);
-        }
-        // All 32 keys must be findable.
-        for i in 0..32u32 {
-            let cap = (idx.mask as usize) + 1;
-            let hash = knuth_hash(i);
-            let mut slot = hash & (idx.mask as usize);
-            let found = loop {
-                let entry = unsafe { &*idx.entries_ptr.add(slot) };
-                if entry.key == EMPTY_KEY {
-                    break false;
-                }
-                if entry.key == i {
-                    let chain = walk_chain(idx.values_ptr, entry.head);
-                    break chain.contains(&(i * 10));
-                }
-                slot = (slot + 1) & (cap - 1);
-            };
-            assert!(found, "key {i} not found after rehash");
-        }
-    }
-}
-
 // ─── JIT-accessible dedup hash table ────────────────────────────────────────
 
 /// Sentinel value: a slot whose hash field equals `JITDEDUP_EMPTY` is vacant.
@@ -811,9 +644,14 @@ impl std::fmt::Debug for JitDedupTable {
 
 impl Clone for JitDedupTable {
     fn clone(&self) -> Self {
-        // Rebuild from scratch — the clone starts empty; it will be repopulated
-        // by `update_jit_indices` on the next iteration.
-        Self::new(self.stride.saturating_sub(1))
+        let mut copy = Self::new(self.stride - 1);
+        if self.handle.cap != 0 {
+            copy.entries_vec.clone_from(&self.entries_vec);
+            copy.handle.entries = copy.entries_vec.as_mut_ptr();
+            copy.handle.cap = self.handle.cap;
+            copy.count = self.count;
+        }
+        copy
     }
 }
 
@@ -903,19 +741,17 @@ impl JitDedupTable {
     /// Does nothing if the table already has at least `hint_cap` capacity.
     /// Used to avoid repeated reallocs when the expected number of unique tuples
     /// is known from a previous run.
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub fn reserve(&mut self, hint_cap: u32) {
         let cur_cap = self.handle.cap;
         if cur_cap >= hint_cap {
             return;
         }
-        // Round up to the next power of two >= hint_cap.
-        let new_cap = (hint_cap as usize).next_power_of_two();
-        let stride = self.stride;
-        let mut new_entries = vec![JITDEDUP_EMPTY; new_cap * stride];
-        self.handle.entries = new_entries.as_mut_ptr();
-        self.handle.cap = new_cap as u32;
-        self.entries_vec = new_entries;
-        // count stays at 0.
+        // Hot runs may already contain facts. Preserve them when applying
+        // a larger capacity hint learned from another engine.
+        if let Some(cap) = hint_cap.checked_next_power_of_two() {
+            self.rehash(cap as usize);
+        }
     }
 
     /// Insert a packed tuple (unconditional — caller guarantees no duplicate).
@@ -943,13 +779,13 @@ impl JitDedupTable {
         let cur_cap = self.handle.cap as usize;
         // Grow when load factor > 75 %.
         if cur_cap == 0 || (self.count + 1) * 4 > cur_cap * 3 {
-            self.do_grow(cur_cap);
+            self.rehash(if cur_cap == 0 { 16 } else { cur_cap * 2 });
         }
     }
 
     #[cold]
-    fn do_grow(&mut self, cur_cap: usize) {
-        let new_cap = if cur_cap == 0 { 16 } else { cur_cap * 2 };
+    fn rehash(&mut self, new_cap: usize) {
+        let cur_cap = self.handle.cap as usize;
         let stride = self.stride;
         let mut new_entries = vec![JITDEDUP_EMPTY; new_cap * stride];
         let mask = new_cap - 1;

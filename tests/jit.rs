@@ -1,9 +1,13 @@
+#![cfg(all(
+    feature = "jit-asm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 //! Tests for the JIT compiler.
 
-use crate::eval::Engine;
-use crate::eval::value::Value;
-use crate::ir::Program;
-use crate::syntax::AscentProgram;
+use ascent_interpreter::eval::Engine;
+use ascent_interpreter::eval::value::Value;
+use ascent_interpreter::ir::Program;
+use ascent_interpreter::syntax::AscentProgram;
 
 /// Run a program with JIT and without, assert same results.
 fn assert_jit_equivalence(input: &str, facts: &[(&str, Vec<Vec<Value>>)], query_rel: &str) {
@@ -14,10 +18,11 @@ fn assert_jit_equivalence(input: &str, facts: &[(&str, Vec<Vec<Value>>)], query_
     let mut engine_interp = Engine::new(program.clone());
     for (rel, tuples) in facts {
         for tuple in tuples {
-            engine_interp.insert(rel, tuple.clone());
+            engine_interp.insert(rel, tuple.clone()).unwrap();
         }
     }
-    engine_interp.run();
+    engine_interp.run().unwrap();
+    engine_interp.materialize();
     let mut interp_results: Vec<Vec<Value>> = engine_interp
         .relation(query_rel)
         .unwrap()
@@ -31,10 +36,10 @@ fn assert_jit_equivalence(input: &str, facts: &[(&str, Vec<Vec<Value>>)], query_
     engine_jit.enable_jit().expect("JIT init should succeed");
     for (rel, tuples) in facts {
         for tuple in tuples {
-            engine_jit.insert(rel, tuple.clone());
+            engine_jit.insert(rel, tuple.clone()).unwrap();
         }
     }
-    engine_jit.run();
+    engine_jit.run().unwrap();
 
     // Assert the JIT actually engaged for this program: at least one stratum
     // must have compiled to native code. Without this, a JIT-ineligible program
@@ -80,10 +85,10 @@ fn assert_packed_jit_equivalence(input: &str, facts: &[(&str, Vec<Vec<Value>>)],
     engine.enable_jit().expect("JIT init should succeed");
     for (rel, tuples) in facts {
         for tuple in tuples {
-            engine.insert(rel, tuple.clone());
+            engine.insert(rel, tuple.clone()).unwrap();
         }
     }
-    engine.run();
+    engine.run().unwrap();
     engine.materialize();
 
     for (rel, _) in facts {
@@ -105,7 +110,9 @@ fn assert_packed_jit_equivalence(input: &str, facts: &[(&str, Vec<Vec<Value>>)],
 
 #[test]
 fn test_jit_compiler_creation() {
-    let compiler = super::JitCompiler::new();
+    let compiler =
+        Engine::new(Program::from_ast(syn::parse_str("relation r(i32);").unwrap()).unwrap())
+            .enable_jit();
     assert!(
         compiler.is_ok(),
         "JIT compiler creation failed: {:?}",
@@ -451,14 +458,16 @@ fn test_field_access_falls_back_to_interpretation() {
     let program = Program::from_ast(ast).expect("lowering should succeed");
     let mut engine = Engine::new(program);
     engine.enable_jit().expect("JIT init should succeed");
-    engine.insert(
-        "pairs",
-        vec![
-            Value::I32(1),
-            Value::tuple(vec![Value::I32(10), Value::I32(20)]),
-        ],
-    );
-    engine.run();
+    engine
+        .insert(
+            "pairs",
+            vec![
+                Value::I32(1),
+                Value::tuple(vec![Value::I32(10), Value::I32(20)]),
+            ],
+        )
+        .unwrap();
+    engine.run().unwrap();
 
     let results: Vec<Vec<Value>> = engine
         .relation("firsts")
@@ -877,9 +886,9 @@ fn test_shared_jit_different_arity_heads() {
     // Run A with JIT, compile the stratum function into the cache.
     let mut engine_a = Engine::new(program_a);
     engine_a.enable_jit().expect("JIT init");
-    engine_a.insert("edge", edges[0].clone());
-    engine_a.insert("edge", edges[1].clone());
-    engine_a.run();
+    engine_a.insert("edge", edges[0].clone()).unwrap();
+    engine_a.insert("edge", edges[1].clone()).unwrap();
+    engine_a.run().unwrap();
     engine_a.materialize();
 
     let pair_results: Vec<Vec<Value>> = engine_a
@@ -893,19 +902,15 @@ fn test_shared_jit_different_arity_heads() {
     // Share JIT with engine B. Before the fix, B would hit the cache for stratum 0
     // but its runtime has rule_ctxs[0] pointing to `quint` (arity=5), while the cached
     // JIT function was compiled to insert tuples of arity=2 → arity mismatch panic.
-    #[cfg(all(target_arch = "x86_64", feature = "jit"))]
     let shared = engine_a.share_jit_compiler().expect("share JIT");
 
     let mut engine_b = Engine::new(program_b);
-    #[cfg(all(target_arch = "x86_64", feature = "jit"))]
     engine_b.set_jit_compiler(shared);
-    #[cfg(not(all(target_arch = "x86_64", feature = "jit")))]
-    engine_b.enable_jit().expect("JIT init");
 
-    engine_b.insert("edge", edges[0].clone());
-    engine_b.insert("edge", edges[1].clone());
+    engine_b.insert("edge", edges[0].clone()).unwrap();
+    engine_b.insert("edge", edges[1].clone()).unwrap();
     // This run would have panicked before the fix.
-    engine_b.run();
+    engine_b.run().unwrap();
     engine_b.materialize();
 
     let quint_results: Vec<Vec<Value>> = engine_b
@@ -1109,13 +1114,7 @@ fn test_packed_jit_negation_arity5() {
 
 #[cfg(feature = "specialized")]
 #[test]
-fn test_packed_jit_negation_arity6_documented_limitation() {
-    // Negation arity 6 exceeds the asm backend's register-passing capacity
-    // (rel + 6 values = 7 args > 6 SysV integer argument registers) and is
-    // not supported. This locks in the *documented* fallback behavior: the
-    // program must still run correctly via interpreter fallback (never panic
-    // or miscompile), and the fallback reason must name the actual
-    // structural cause rather than a generic failure.
+fn test_packed_jit_negation_arity6() {
     let ast: AscentProgram = syn::parse_str(
         r#"
             relation sextuple(i32, i32, i32, i32, i32, i32);
@@ -1128,18 +1127,21 @@ fn test_packed_jit_negation_arity6_documented_limitation() {
     let program = Program::from_ast(ast).expect("lowering should succeed");
     let mut engine = Engine::new(program);
     engine.enable_jit().expect("JIT init should succeed");
-    engine.insert(
-        "sextuple",
-        vec![
-            Value::I32(1),
-            Value::I32(2),
-            Value::I32(3),
-            Value::I32(4),
-            Value::I32(5),
-            Value::I32(6),
-        ],
-    );
-    engine.run();
+    engine
+        .insert(
+            "sextuple",
+            vec![
+                Value::I32(1),
+                Value::I32(2),
+                Value::I32(3),
+                Value::I32(4),
+                Value::I32(5),
+                Value::I32(6),
+            ],
+        )
+        .unwrap();
+    engine.run().unwrap();
+    engine.materialize();
 
     let results: Vec<Vec<Value>> = engine
         .relation("filtered6")
@@ -1157,22 +1159,10 @@ fn test_packed_jit_negation_arity6_documented_limitation() {
             Value::I32(5),
             Value::I32(6),
         ]],
-        "interpreter fallback must still produce correct results for arity-6 negation"
+        "wide negation must preserve non-matching rows"
     );
 
-    let stats = engine.jit_stats();
-    assert!(
-        !stats.jit_engaged(),
-        "arity-6 negation is expected to fall back to interpretation (not yet supported)"
-    );
-    assert!(
-        stats
-            .fallback_strata
-            .iter()
-            .any(|(_, reason)| reason.contains("arity") && reason.contains('5')),
-        "fallback reason should name the arity-5 register-passing cap, got: {:?}",
-        stats.fallback_strata
-    );
+    assert!(engine.jit_stats().jit_engaged());
 }
 
 #[cfg(feature = "specialized")]
@@ -1386,6 +1376,7 @@ fn test_custom_type_packed_jit_equivalence() {
             .unwrap();
     }
     engine_interp.run().unwrap();
+    engine_interp.materialize();
     let mut interp_results: Vec<Vec<Value>> = engine_interp
         .relation("same_x")
         .unwrap()
@@ -1544,7 +1535,7 @@ fn test_custom_type_readback_reinsert_stays_packed() {
 /// results" rather than "table isolation across engines" (option (b) would have
 /// provided the latter, at the cost of plumbing the table pointer through the JIT
 /// runtime context and into `stratum_fingerprint`).
-#[cfg(all(feature = "specialized", feature = "jit", target_arch = "x86_64"))]
+
 #[test]
 fn test_custom_type_shared_jit_compiler_two_engines() {
     let src = r#"
@@ -1638,4 +1629,324 @@ fn test_custom_type_shared_jit_compiler_two_engines() {
          stratum fell back to interpretation: {:?}",
         stats_b.fallback_strata
     );
+}
+
+fn run_shared_jit(source: &str) {
+    let ast: AscentProgram = syn::parse_str(source).unwrap();
+    let program = Program::from_ast(ast).expect("lowering should succeed");
+    // warmup
+    let mut warmup = Engine::new(program.clone());
+    warmup.enable_jit().expect("JIT init should succeed");
+    warmup.run().unwrap();
+    let jit = warmup.share_jit_compiler().unwrap();
+    // hot run
+    let mut engine = Engine::new(program);
+    engine.set_jit_compiler(jit);
+    engine.run().unwrap();
+}
+
+#[test]
+fn tc_shared_jit() {
+    let mut source = String::from("relation edge(i32,i32);\nrelation path(i32,i32);\n");
+    for i in 1..10 {
+        source.push_str(&format!("edge({},{});\n", i, i + 1));
+    }
+    source.push_str("path(x,y) <-- edge(x,y);\npath(x,z) <-- edge(x,y),path(y,z);\n");
+    run_shared_jit(&source);
+}
+
+#[test]
+fn tc_shared_jit_external_facts() {
+    // Verifies shared-JIT correctness across multiple hot runs with external facts.
+    // Use small n and few iterations to keep debug-mode runtime acceptable.
+    let source = "relation edge(i32,i32);\nrelation path(i32,i32);\npath(x,y) <-- edge(x,y);\npath(x,z) <-- edge(x,y),path(y,z);\n";
+    let ast: AscentProgram = syn::parse_str(source).unwrap();
+    let program = Program::from_ast(ast).expect("lowering should succeed");
+    let n = 10i32;
+    // warmup
+    let mut warmup = Engine::new(program.clone());
+    warmup.enable_jit().expect("JIT init should succeed");
+    for i in 1..n {
+        warmup
+            .insert("edge", vec![Value::I32(i), Value::I32(i + 1)])
+            .unwrap();
+    }
+    warmup.run().unwrap();
+    let jit = warmup.share_jit_compiler().unwrap();
+    // hot runs: verify correctness across several iterations
+    for _ in 0..10 {
+        let mut engine = Engine::new(program.clone());
+        engine.set_jit_compiler(jit.clone());
+        for i in 1..n {
+            engine
+                .insert("edge", vec![Value::I32(i), Value::I32(i + 1)])
+                .unwrap();
+        }
+        engine.run().unwrap();
+        let rel = engine.relation("path").unwrap();
+        let expected = (n * (n - 1) / 2) as usize;
+        assert_eq!(
+            rel.len(),
+            expected,
+            "expected {expected} path tuples from shared jit run"
+        );
+    }
+}
+
+fn engine_for(source: &str) -> Engine {
+    let ast = syn::parse_str(source).unwrap();
+    let mut engine = Engine::new(Program::from_ast(ast).unwrap());
+    engine.enable_jit().unwrap();
+    engine
+}
+
+#[test]
+fn shared_cache_distinguishes_predicates_and_projections() {
+    let source = "relation input(i32); relation output(i32); output(x + 1) <-- input(x), if x > 0;";
+    let mut first = engine_for(source);
+    first.insert("input", vec![Value::I32(3)]).unwrap();
+    first.run().unwrap();
+    first.materialize();
+    assert!(first.relation("output").unwrap().contains(&[Value::I32(4)]));
+    let shared = first.share_jit_compiler().unwrap();
+    for (condition, projection, expected) in [("x < 0", "x + 1", -2), ("x > 0", "x + 5", 8)] {
+        let mut other = engine_for(&format!(
+            "relation input(i32); relation output(i32); output({projection}) <-- input(x), if {condition};"
+        ));
+        other.set_jit_compiler(shared.clone());
+        for x in [-3, 3] {
+            other.insert("input", vec![Value::I32(x)]).unwrap();
+        }
+        other.run().unwrap();
+        other.materialize();
+        let output = other.relation("output").unwrap();
+        assert_eq!(output.len(), 1);
+        assert!(output.contains(&[Value::I32(expected)]));
+    }
+}
+
+#[test]
+fn iteration_limit_stops_generated_fixpoint() {
+    let mut engine = engine_for("relation r(i32); r(x + 1) <-- r(x), if x < 5;");
+    engine.insert("r", vec![Value::I32(0)]).unwrap();
+    engine.set_max_iterations(1);
+    assert!(matches!(
+        engine.run(),
+        Err(ascent_interpreter::eval::EvalError::IterationLimitExceeded { limit: 1 })
+    ));
+    assert!(engine.jit_stats().jit_engaged());
+}
+
+#[test]
+fn invalid_arithmetic_skips_only_the_affected_row() {
+    for op in ["/", "%", "<<", ">>"] {
+        let source = format!(
+            "relation input(i32,i32); relation output(i32); output(x {op} y) <-- input(x,y);"
+        );
+        let mut engine = engine_for(&source);
+        let mut reference =
+            Engine::new(Program::from_ast(syn::parse_str(&source).unwrap()).unwrap());
+        for (x, y) in [(i32::MIN, -1), (3, 0), (-12, 2), (1, 32), (1, -2)] {
+            let row = vec![Value::I32(x), Value::I32(y)];
+            engine.insert("input", row.clone()).unwrap();
+            reference.insert("input", row).unwrap();
+        }
+        reference.run().unwrap();
+        reference.materialize();
+        engine.run().unwrap();
+        engine.materialize();
+        let expected = reference.relation("output").unwrap();
+        let result = engine.relation("output").unwrap();
+        assert_eq!(expected.len(), result.len(), "{op}");
+        assert!(expected.iter().all(|tuple| result.contains(tuple)), "{op}");
+        assert!(engine.jit_stats().jit_engaged(), "{op}");
+    }
+}
+
+#[test]
+fn wide_negation_checks_the_last_column() {
+    let mut engine = engine_for(
+        "
+        relation row(i32,i32,i32,i32,i32,i32,i32,i32);
+        relation blocked(i32,i32,i32,i32,i32,i32,i32,i32);
+        relation allowed(i32);
+        allowed(h) <-- row(a,b,c,d,e,f,g,h), !blocked(a,b,c,d,e,f,g,h);
+    ",
+    );
+    for h in [8, 9] {
+        let tuple = (1..=7).chain([h]).map(Value::I32).collect::<Vec<_>>();
+        engine.insert("row", tuple.clone()).unwrap();
+        if h == 8 {
+            engine.insert("blocked", tuple).unwrap();
+        }
+    }
+    engine.run().unwrap();
+    engine.materialize();
+    assert!(engine.jit_stats().jit_engaged());
+    let output = engine.relation("allowed").unwrap();
+    assert_eq!(output.len(), 1);
+    assert!(output.contains(&[Value::I32(9)]));
+}
+
+#[test]
+fn shared_compiler_reuses_code_after_new_facts() {
+    let mut engine =
+        engine_for("relation edge(i32,i32); relation next(i32); next(y) <-- edge(1,y);");
+    for y in 1..=3 {
+        engine
+            .insert("edge", vec![Value::I32(1), Value::I32(y)])
+            .unwrap();
+        engine.run().unwrap();
+        engine.materialize();
+        assert_eq!(engine.relation("next").unwrap().len(), y as usize);
+    }
+    assert!(engine.jit_stats().jit_engaged());
+}
+
+#[test]
+fn merge_keeps_unsigned_sort_order_for_negative_values() {
+    let inputs = vec![(0, 1), (1, -2), (1, 3), (0, -2), (0, 3), (1, 7), (0, 9)];
+    let facts = inputs
+        .into_iter()
+        .map(|(x, y)| vec![Value::I32(x), Value::I32(y)])
+        .collect();
+    assert_packed_jit_equivalence(
+        "
+        relation edge(i32,i32); relation result(i32,i32,i32);
+        result(x,y,z) <-- edge(x,y), edge(y,z), edge(x,z);
+    ",
+        &[("edge", facts)],
+        "result",
+    );
+}
+
+#[test]
+fn bounded_differential_graphs() {
+    let source = "
+        relation edge(i32, i32);
+        relation path(i32, i32);
+        path(x, y) <-- edge(x, y);
+        path(x, z) <-- path(x, y), edge(y, z);
+    ";
+    let mut state = 41u32;
+    for size in 2..=12 {
+        let mut rows = Vec::new();
+        for x in 0..size {
+            for y in 0..size {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if state >> 29 == 0 {
+                    rows.push(vec![Value::I32(x), Value::I32(y)]);
+                }
+            }
+        }
+        assert_jit_equivalence(source, &[("edge", rows)], "path");
+    }
+}
+
+#[test]
+fn wildcard_negation_uses_interpreter() {
+    let mut engine = engine_for(
+        "
+        relation input(i32);
+        relation blocked(i32,i32);
+        relation allowed(i32);
+        allowed(x) <-- input(x), !blocked(x,_);
+    ",
+    );
+    engine.insert("input", vec![Value::I32(1)]).unwrap();
+    engine
+        .insert("blocked", vec![Value::I32(1), Value::I32(8)])
+        .unwrap();
+    engine.run().unwrap();
+    engine.materialize();
+    assert!(engine.relation("allowed").unwrap().is_empty());
+    assert!(!engine.jit_stats().jit_engaged());
+}
+
+#[test]
+fn short_circuit_and_nested_invalid_arithmetic() {
+    let rows = [(12, 0), (6, 2), (4, -2), (i32::MIN, -1), (1, 1)]
+        .into_iter()
+        .map(|(x, y)| vec![Value::I32(x), Value::I32(y)])
+        .collect::<Vec<_>>();
+    for rule in [
+        "out(x) <-- input(x,y), if y == 0 || (y > 0 && x / y > 2);",
+        "out(x + (9 - (x / y))) <-- input(x,y);",
+        "out(x) <-- input(x,y), if x % y == 0;",
+        "out(x / -1) <-- input(x,y);",
+        "out(x << 32) <-- input(x,y);",
+    ] {
+        let source = format!("relation input(i32,i32); relation out(i32); {rule}");
+        assert_jit_equivalence(&source, &[("input", rows.clone())], "out");
+    }
+}
+
+#[test]
+fn aggregate_result_is_bound_before_filter() {
+    for cmp in ["== 3", "!= 3"] {
+        let source = format!(
+            "relation input(i32); relation out(i32);
+            out(n) <-- agg n = sum(x) in input(x), if n {cmp};"
+        );
+        let rows = (1..=3).map(|x| vec![Value::I32(x)]).collect();
+        assert_jit_equivalence(&source, &[("input", rows)], "out");
+    }
+}
+
+#[test]
+fn duplicate_heavy_multi_head_join() {
+    let source = "relation row(i32,i32); relation out(i32); relation pair(i32,i32);
+        out(x), pair(x,y) <-- row(x,y);";
+    let rows = (0..1025)
+        .map(|y| vec![Value::I32(y % 4), Value::I32(y)])
+        .collect();
+    let input = [("row", rows)];
+    for name in ["out", "pair"] {
+        assert_jit_equivalence(source, &input, name);
+    }
+}
+
+#[test]
+fn count_filter_preserves_i64_intermediate_type() {
+    let source = "relation input(i32); relation out(i32);
+        out(n) <-- agg n = count() in input(_x), if n == 3;";
+    let mut engine = engine_for(source);
+    let mut reference = Engine::new(Program::from_ast(syn::parse_str(source).unwrap()).unwrap());
+    for e in [&mut reference, &mut engine] {
+        for i in 1..=3 {
+            e.insert("input", vec![Value::I32(i)]).unwrap();
+        }
+        e.run().unwrap();
+        e.materialize();
+    }
+    let expected = reference.relation("out").unwrap();
+    let actual = engine.relation("out").unwrap();
+    assert_eq!(actual.len(), expected.len());
+    assert!(expected.iter().all(|tuple| actual.contains(tuple)));
+    assert!(!engine.jit_stats().jit_engaged());
+}
+
+#[test]
+fn vector_batches_tail_and_nested_column_scans() {
+    let mut facts = vec![("seed", vec![vec![Value::I32(10)]])];
+    facts.push((
+        "outer_edge",
+        (0..17)
+            .map(|x| vec![Value::I32(10), Value::I32(x)])
+            .collect(),
+    ));
+    facts.push((
+        "inner_edge",
+        (0..17)
+            .flat_map(|x| (0..19).map(move |y| vec![Value::I32(x), Value::I32(y)]))
+            .collect(),
+    ));
+    for condition in ["y > 3", "y < y", "y < x"] {
+        let program = format!(
+            "relation seed(i32); relation outer_edge(i32,i32);
+            relation inner_edge(i32,i32); relation result(i32,i32);
+            result(x,y) <-- seed(k), outer_edge(k,x) if x < 13, inner_edge(x,y) if {condition};"
+        );
+        assert_packed_jit_equivalence(&program, &facts, "result");
+    }
 }

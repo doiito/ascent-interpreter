@@ -255,7 +255,7 @@ fn parity_disjunction_or() {
         relation a(i32);
         relation b(i32);
         relation c(i32);
-        c(x) <-- (a(x) || b(x));
+        c(x) <-- (a(x) | b(x));
     }
     must_parse("relation a(i32);\nrelation b(i32);\nrelation c(i32);\nc(x) <-- (a(x) || b(x));");
 }

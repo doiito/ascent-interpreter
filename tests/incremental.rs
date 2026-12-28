@@ -405,3 +405,37 @@ fn source_batch_retract() {
     let tuples = collect_rel(&engine, "fact");
     assert_eq!(tuples, vec![vec![Value::I32(3)]]);
 }
+
+#[test]
+fn aggregate_replaces_old_value_and_keeps_sibling_outputs() {
+    let source = "relation input(i32); relation sum_of(i32); relation copy(i32);
+        sum_of(s) <-- agg s = sum(x) in input(x);
+        copy(x) <-- input(x);";
+    let mut e = Engine::new(parse(source));
+    e.insert("input", vec![Value::I32(4)]).unwrap();
+    e.run().unwrap();
+    e.insert("input", vec![Value::I32(6)]).unwrap();
+    e.run_incremental(&["input"], &[]).unwrap();
+    e.materialize();
+    assert_eq!(collect_rel(&e, "sum_of"), vec![vec![Value::I32(10)]]);
+    assert_eq!(e.relation("copy").unwrap().len(), 2);
+}
+
+#[test]
+fn retraction_reruns_all_writers_including_constant_facts() {
+    let mut e = Engine::new(parse(
+        "relation a(i32); relation b(i32); relation c(i32);
+        c(42); c(x) <-- a(x); c(x) <-- b(x);",
+    ));
+    let id = e.intern_source("change");
+    e.insert_with_source("a", vec![Value::I32(1)], id).unwrap();
+    e.insert("b", vec![Value::I32(2)]).unwrap();
+    e.run().unwrap();
+    assert_eq!(e.retract_source(id), 1);
+    e.run_incremental(&[], &["a"]).unwrap();
+    e.materialize();
+    assert_eq!(
+        collect_rel(&e, "c"),
+        vec![vec![Value::I32(2)], vec![Value::I32(42)]]
+    );
+}
