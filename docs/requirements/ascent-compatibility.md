@@ -59,6 +59,8 @@
 | F09-02 | 双架构交付 | 已验证 | test_complete_archives_and_checksums | 另需 F09 实包运行及 SHA256SUMS 校验 |
 | F09-03 | 创建版本 | 部分 | test_tag_creates_verified_prerelease | 模拟 GitHub CLI，正式写入只在实际发版时验收 |
 | F09-04 | 重入及补传 | 部分 | test_existing_release_only_fills_missing_assets | 模拟重复事件、部分上传、冲突及不可修改的版本 |
+| F09-05 | 日常 CI 自动打包 | 已验证 | test_ci_builds_both_archives_without_a_release_event | 两个构建、三个前置任务、统一组装及摘要链接 |
+| F09-06 | 构建与公开发布隔离 | 已验证 | test_non_tag_builds_cannot_publish | 分支、拉取请求、手动和错误标签均在远端调用前拒绝 |
 | F10-01 | 倾斜连接 | 已验证 | hot_key_uses_the_whole_join_budget | 131072 个匹配只涉及前 1024 行，四线程无回退 |
 | F10-02 | 统一候选限额 | 已验证 | filtered_join_shares_the_exact_candidate_limit | 三线程非整除边界及超限回退 |
 | F10-03 | 行内切分 | 已验证 | several_workers_can_split_one_neighbor_list_in_order | 一个键 16385 个邻居，三个分界均落在该行内部 |

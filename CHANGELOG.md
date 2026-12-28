@@ -4,6 +4,7 @@
 
 ### Added
 
+- Automatic `release-assets` packages and a download link in each successful CI run, including pushes to master, pull requests and manual builds.
 - GitHub Release builds for Linux x86-64 (GNU) and ARM64 (musl), with a manual rehearsal, per-archive JIT checks and SHA-256 verification.
 - Tag and lockfile validation, automatic prerelease detection and safe retries for existing releases.
 

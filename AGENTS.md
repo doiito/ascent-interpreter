@@ -31,4 +31,4 @@
 - 从仓库根目录执行 `cargo fetch --locked` 准备缓存。独立解析测试工程另运行 `cargo fetch --locked --manifest-path fuzz/Cargo.toml`，更新版本时同步两份锁文件，并执行 `scripts/check.sh feature F11`。按需指定 `ASCENT_GCC_BIN`、`ASCENT_ARM64_PREFIX` 和 `ASCENT_ARM64_RUNNER`。由 `scripts/env.sh` 设置当前工作树的构建目录，禁止向跟踪的配置写入机器路径或引用其他检出目录。
 - 先运行 `scripts/check.sh feature FNN` 对应的专项，再运行 `scripts/check.sh local`、`scripts/check.sh verified` 和 `scripts/check.sh feature F06`。内存检查使用 `ASCENT_ASAN_LEAKS=1 scripts/check-asan.sh`。文档变更从 `docs` 目录运行 `bun run build`，并核验正文链接和命令示例。
 - 使用非交互 Git 命令，只暂存本次变更。提交前检查 `git diff --cached --check` 和实际补丁，保留已有的未暂存改动。使用仓库门禁检查格式和质量，避免自动重写或暂存整份工作区。
-- 发布改动按[发布与恢复](docs/requirements/release-automation.md)执行。手动 Release 演练只构建和校验附件。推送版本标签会触发公开发布，只有明确要求发版时才操作。
+- 发布改动按[发布与恢复](docs/requirements/release-automation.md)执行。推送 master、向 master 提交 PR 和手动 CI 都会自动组装 `release-assets`。从运行摘要下载，核对提交和 SHA-256。手动 Release 演练也只构建和校验附件。推送版本标签会触发公开发布，只有明确要求发版时才操作。

@@ -10,6 +10,19 @@ The [documentation overview](docs/index.md) links the [CLI guide](docs/guide/get
 
 ## Linux release downloads
 
+Every successful [CI run](https://github.com/doiito/ascent-interpreter/actions/workflows/ci.yml) for a push to `master`, a pull request targeting `master` or a manual build automatically produces **release-assets**. Open the run summary and select **Download release-assets** or find it under **Artifacts**. The ZIP contains both Linux archives and `SHA256SUMS`. Extract the ZIP, then run `sha256sum --check SHA256SUMS` in the extracted directory. Use the run commit and `BUILD.json` to identify the exact build.
+
+To download a specific CI build with GitHub CLI, replace `RUN_ID` with its numeric run ID.
+
+```bash
+gh run download RUN_ID --repo doiito/ascent-interpreter --name release-assets --dir dist
+(cd dist && sha256sum --check SHA256SUMS)
+```
+
+CI artifacts expire according to the repository retention policy. Branch builds and pull requests do not create public releases.
+
+### Tagged releases
+
 Choose a version on [GitHub Releases](https://github.com/doiito/ascent-interpreter/releases). Download `SHA256SUMS` and the matching `.tar.gz` to an empty directory. Use `x86_64-unknown-linux-gnu` for x86-64 Linux with glibc or `aarch64-unknown-linux-musl` for ARM64 Linux. Each archive contains the CLI, its build record, README, changelog and a sample graph.
 
 ```bash

@@ -2,10 +2,22 @@
 
 本流程向 [GitHub Releases](https://github.com/doiito/ascent-interpreter/releases) 交付 Linux 命令行程序。库的 crates.io 发布、生产性能审批和生产部署各自独立。ARM64 仅做 QEMU 功能验证。正式部署还需按[生产门禁](release.md)审批。
 
+## 日常 CI 自动生成发布包
+
+推送到 master、向 master 提交 PR 或手动运行 [CI](https://github.com/doiito/ascent-interpreter/actions/workflows/ci.yml) 都会触发构建。三个检查任务通过后，assemble 自动生成 `release-assets`。在运行摘要点击 Download release-assets，或从 Artifacts 区域下载。解压 ZIP 后核对两包摘要。也可选择具体运行编号下载。
+
+```bash
+gh run list --repo doiito/ascent-interpreter --workflow ci.yml --status success --limit 5
+gh run download RUN_ID --repo doiito/ascent-interpreter --name release-assets --dir dist
+(cd dist && sha256sum --check SHA256SUMS)
+```
+
+将 RUN_ID 换为目标提交的运行编号，使用空目录接收。每个成功运行独立保存附件，过期时间取决于仓库设置。相同清单版本可能对应多个提交，用各包的 `BUILD.json` 与运行页 SHA 核对。PR 构建对应被测试的合并提交。两个 `package-*` 附件用于传递单个平台的归档，完整交付取 `release-assets`。普通 CI 不创建 Git 标签或公开版本。
+
 ## 维护者操作
 
 1. 修改 `Cargo.toml` 中的版本，按相同版本更新 `Cargo.lock` 和 `fuzz/Cargo.lock` 的本包条目，运行 `scripts/check.sh feature F11` 核对独立工程。核对 `cargo metadata --locked --offline --no-deps --format-version 1`，将本次变更从 `CHANGELOG.md` 的 Unreleased 移到对应版本，复核 README 和兼容性记录。合入目标提交后再演练。
-2. 在 [Release 工作流](https://github.com/doiito/ascent-interpreter/actions/workflows/release.yml) 的 Run workflow 中选分支，或运行下方命令。等待 version、quality、assemble 通过，确认 publish 为 skipped。在同一次运行的 Artifacts 中下载 `release-assets` 并核对提交、两个压缩包和校验和。演练只产生 Actions 临时附件。
+2. 在 [Release 工作流](https://github.com/doiito/ascent-interpreter/actions/workflows/release.yml) 的 Run workflow 中选分支，或运行下方命令。等待 version 和 quality 下的各项检查及 assemble 通过，确认 publish 为 skipped。在同一次运行的 Artifacts 中下载 `release-assets` 并核对提交、两个压缩包和校验和。演练只产生 Actions 临时附件。
 3. 对同一已复核提交推送版本标签。标签名以小写 `v` 开头，严格匹配包版本。下例从当前已检出的清单取值，仅在决定对外发布后执行第二组命令。不要重复使用标签。
 
 ```bash
@@ -38,6 +50,8 @@ test -z "$(git status --porcelain)" &&
 | F09-02 | 两种 Linux CLI 的用户。仅交付默认功能的 Release 构建，每包和解压后的 tar 各限 64 MiB，单次运行示例上限 60 秒 | 任一构建、清单、权限位、结果、JIT 接管或摘要检查失败均阻止上传。临时产物只用于排查 |
 | F09-03 | 标签发布者。普通任务只读仓库，发布任务单独申请 contents 写入权。同一引用串行，远端标签最多解引用八层。发布任务上限 10 分钟 | 手动运行、标签删除、移动或身份无法确认时不写。遇到现有草稿交由维护者审阅 |
 | F09-04 | 从网页发版及重跑的维护者。最多处理两包和一个摘要文件。不改说明和其他附件 | 所有已有同名文件需先匹配远端 SHA-256。缺摘要、冲突或不可修改时停止，保留原文件 |
+| F09-05 | 日常 CI 使用者。单个运行自动生成一个包含两包和摘要的 ZIP，组装限 10 分钟 | 所有质量任务成功后才组装。下载使用同一次运行的附件 |
+| F09-06 | 仓库维护者。CI 只有读取仓库权限，发布入口额外检查事件类型和标签引用 | 分支推送、PR 和手动执行只出包，不创建或修改公开版本 |
 
 ## BUILT
 
@@ -47,11 +61,11 @@ test -z "$(git status --porcelain)" &&
 
 ## 失败恢复与回滚
 
-- 若 GitHub Actions 未运行，确认工作流已存在于目标提交，仓库允许 Actions 使用本流程引用的官方动作，标签匹配，并检查组织是否限制发布任务写入。普通 master 推送只触发日常 CI 和适用的文档检查。
+- 若 GitHub Actions 未运行，确认工作流已存在于目标提交，仓库允许 Actions 使用本流程引用的官方动作，标签匹配，并检查组织是否限制发布任务写入。普通 master 推送的包在 CI 运行摘要中，只有标签或已公开版本事件才进入公开发布任务。
 - 若质量或打包失败，保留最初的日志和样本。先定位失败的独立门禁。外部依赖恢复时可重跑原提交。需要修改代码时重新审阅并发布新版本。
 - 若上传中断，先确认是否留下草稿。维护者核对草稿提交和文件后手动处理，工作流不会接管草稿。公开版本缺少文件可重跑原任务，摘要冲突或不可修改时以新版本纠正。
-- 需要回滚时停止分发问题版本，回到此前已验证的版本和校验和，从输入重建引擎。可单独禁用 Release，保留 CI。禁止移动已发布标签或替换同名文件掩盖失败。
+- 需要回滚时停止分发问题版本，回到此前已验证的版本和校验和，从输入重建引擎。可单独禁用 Release，保留 CI 自动打包。若组装逻辑异常，可回滚到 `84d9ca8` 的手动演练与标签工作流。禁止移动已发布标签或替换同名文件掩盖失败。
 
 ## CHECKED
 
-本地配置好[交叉工具链和 QEMU](release.md#qemu-复现配置)后运行 `scripts/check.sh feature F09`。该命令在临时目录完成双架构构建、实包核验与摘要复核，使用合成数据模拟远端写入。它不会创建标签、草稿或正式版本。具体执行记录见[跟踪记录](history.md#发布自动化-checked)。
+本地配置好[交叉工具链和 QEMU](release.md#qemu-复现配置)后运行 `scripts/check.sh feature F09`。该命令在临时目录完成双架构构建、实包核验与摘要复核，使用合成数据模拟远端写入。它不会创建标签、草稿或正式版本。具体执行记录见[发布自动化](history.md#发布自动化-checked)和[日常 CI 打包](history.md#日常-ci-打包-checked)。

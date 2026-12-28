@@ -27,7 +27,7 @@ features:
     details: Inspect JIT cache hits, compilation and setup times, worker counts and fallback reasons.
 ---
 
-This independent fork is a development candidate. Native x86-64 and ARM64 under QEMU passed the functional checks. Shared-host measurements remain diagnostic. The parallel join path now splits high-degree keys and shares the candidate budget across workers. Use the [release guide](./requirements/release-automation.md) to rehearse a build or verify a download. Read the [validation history](./requirements/history.md) and [release checks](./requirements/release.md) before deploying.
+This independent fork is a development candidate. Native x86-64 and ARM64 under QEMU passed the functional checks. Shared-host measurements remain diagnostic. The parallel join path now splits high-degree keys and shares the candidate budget across workers. Every successful [CI run](https://github.com/doiito/ascent-interpreter/actions/workflows/ci.yml) provides a `release-assets` download with both Linux archives and their checksums. Use the [release guide](./requirements/release-automation.md) to rehearse a build or verify a download. Read the [validation history](./requirements/history.md) and [release checks](./requirements/release.md) before deploying.
 
 See the [Ascent compatibility matrix](./requirements/ascent-compatibility.md) for tested language features and the [optimization design](./requirements/optimization.md) for resource limits. The [incremental design](./requirements/incremental-optimization.md) covers shared outputs and independent updates.
 

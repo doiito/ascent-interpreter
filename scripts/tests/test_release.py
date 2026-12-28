@@ -76,7 +76,7 @@ class ReleaseTests(unittest.TestCase):
             responses = [json.dumps(dict(object=dict(type="tag", sha="2" * 40))),
                          self.ref(), None, "", self.published(files, immutable=True)]
             with patch.object(release, "gh", side_effect=responses) as gh:
-                release.publish(tag, self.commit, "push", self.repo, files)
+                release.publish(tag, self.commit, "push", "refs/tags/" + tag, self.repo, files)
                 args = gh.call_args_list[3].args
                 self.assertEqual(args[:3], ("release", "create", tag))
                 self.assertIn("--verify-tag", args)
@@ -95,7 +95,7 @@ class ReleaseTests(unittest.TestCase):
             if previous != complete:
                 responses.append("")
             with patch.object(release, "gh", side_effect=responses + [complete]) as gh:
-                release.publish(self.tag, self.commit, "release", self.repo, files)
+                release.publish(self.tag, self.commit, "release", "refs/tags/" + self.tag, self.repo, files)
                 writes = [c.args for c in gh.call_args_list if c.args[:2] == ("release", "upload")]
                 self.assertEqual(len(writes), int(previous != complete))
                 if writes:
@@ -116,20 +116,54 @@ class ReleaseTests(unittest.TestCase):
             ("release", [self.ref(), found, json.dumps(damaged)]),
         ]:
             with patch.object(release, "gh", side_effect=responses), self.assertRaises(ValueError):
-                release.publish(self.tag, self.commit, event, self.repo, files)
+                release.publish(self.tag, self.commit, event, "refs/tags/" + self.tag, self.repo, files)
 
     def test_network_error_does_not_mean_missing_release(self):
         failure = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 403")
         with patch("subprocess.run", return_value=failure), self.assertRaises(RuntimeError):
             release.gh("release", "view", "v1.2.3", allow_missing=True)
 
+    def test_ci_builds_both_archives_without_a_release_event(self):
+        ci = Path(".github/workflows/ci.yml").read_text()
+        self.assertIn("branches: [master]", ci)
+        self.assertIn("pull_request:", ci)
+        self.assertIn("workflow_dispatch:", ci)
+        self.assertIn("workflow_call:", ci)
+        self.assertNotIn("inputs.build_packages", ci)
+        build, assemble = ci.split("\n  assemble:\n")
+        for target in release.TARGETS:
+            self.assertIn("scripts/release.py package " + target, build)
+            self.assertIn("name: package-" + target, build)
+        self.assertIn("needs: [check, arm64-qemu, sanitizer]", assemble)
+        self.assertIn("scripts/release.py assemble", assemble)
+        self.assertIn("name: release-assets", assemble)
+        self.assertIn("GITHUB_STEP_SUMMARY", assemble)
+        self.assertNotIn("scripts/release.py publish", ci)
+
+    def test_non_tag_builds_cannot_publish(self):
+        for event, ref in [
+            ("push", "refs/heads/master"),
+            ("pull_request", "refs/pull/17/merge"),
+            ("workflow_dispatch", "refs/heads/master"),
+            ("workflow_dispatch", "refs/tags/" + self.tag),
+        ]:
+            self.assertIsNone(release.tag_ref(event, ref))
+            with patch.object(release, "gh") as gh, self.assertRaises(ValueError):
+                release.publish(self.tag, self.commit, event, ref, self.repo, [])
+            gh.assert_not_called()
+        for event, ref in [("release", "refs/heads/master"), ("push", "refs/tags/v0.0.0"),
+                           ("pull_request", "refs/tags/" + self.tag), ("push", "")]:
+            with patch.object(release, "gh") as gh, self.assertRaises(ValueError):
+                release.publish(self.tag, self.commit, event, ref, self.repo, [])
+            gh.assert_not_called()
+
     def test_workflow_limits_write_access(self):
         workflow = Path(".github/workflows/release.yml").read_text()
         read, publish = workflow.split("\n  publish:\n")
         self.assertNotIn("contents: write", read)
         self.assertIn("uses: ./.github/workflows/ci.yml", read)
-        self.assertIn("needs: quality", read)
-        self.assertIn("needs: assemble", publish)
-        self.assertIn("if: github.event_name == 'release' || github.event_name == 'push'", publish)
+        self.assertIn("needs: quality", publish)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')", publish)
+        self.assertIn("github.event_name == 'release' || github.event_name == 'push'", publish)
         self.assertEqual(publish.count("contents: write"), 1)
         self.assertNotIn("contents: write", Path(".github/workflows/ci.yml").read_text())

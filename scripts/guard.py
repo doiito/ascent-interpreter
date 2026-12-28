@@ -64,7 +64,7 @@ def matrix_evidence(targets, matrix=None):
     expected.update({"F05-01", "F05-02", "F05-06", "F05-07", "F06-01", "F06-02", "F06-03"})
     expected.update({"F05-03", "F05-04", "F07-01", "F07-02", "F07-03", "F07-04", "F07-05"})
     expected.update({"F08-01", "F08-02", "F08-03", "F08-04", "F08-05", "F08-06"})
-    expected.update({"F09-01", "F09-02", "F09-03", "F09-04"})
+    expected.update({"F09-01", "F09-02", "F09-03", "F09-04", "F09-05", "F09-06"})
     expected.update({"F10-01", "F10-02", "F10-03", "F10-04", "F10-05"})
     expected.add("F11-01")
     backlog = {"F05-05"}

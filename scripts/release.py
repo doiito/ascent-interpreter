@@ -53,10 +53,22 @@ def version(manifest, lock, ref=None):
     return tag
 
 
+def tag_ref(event, ref):
+    """Branch, pull request and manual builds only produce Actions artifacts."""
+    if event == "workflow_dispatch":
+        return None
+    if event == "push" and ref.startswith("refs/heads/"):
+        return None
+    if event == "pull_request" and ref.startswith("refs/pull/"):
+        return None
+    require(event in ("push", "release") and ref.startswith("refs/tags/"),
+            "unexpected event or ref")
+    return ref
+
+
 def metadata():
     event = os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch")
-    require(event in ("workflow_dispatch", "push", "release"), "unexpected event")
-    ref = None if event == "workflow_dispatch" else os.environ["GITHUB_REF"]
+    ref = tag_ref(event, os.environ.get("GITHUB_REF", ""))
     tag = version(tomllib.loads(Path("Cargo.toml").read_text()),
                   tomllib.loads(Path("Cargo.lock").read_text()), ref)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -200,8 +212,8 @@ def missing_assets(release, files):
     return missing
 
 
-def publish(tag, commit, event, repo, files):
-    require(event in ("push", "release"), "manual runs cannot publish")
+def publish(tag, commit, event, ref, repo, files):
+    require(tag_ref(event, ref) == "refs/tags/" + tag, "publication requires a matching tag event")
     check_remote_tag(repo, tag, commit)
     args = ["--repo", repo]
     current = gh("release", "view", tag, *args, "--json", "isDraft", allow_missing=True)
@@ -247,8 +259,8 @@ def main():
         with tempfile.TemporaryDirectory(dir="target") as folder:
             rehearse(tag, commit, Path(folder))
     elif args.action == "publish":
-        publish(tag, commit, os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REPOSITORY"],
-                verify(tag, commit))
+        publish(tag, commit, os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"],
+                os.environ["GITHUB_REPOSITORY"], verify(tag, commit))
 
 
 if __name__ == "__main__":
