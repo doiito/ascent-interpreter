@@ -10,9 +10,8 @@
 //! itself a process-global registry keyed by name, for the same reason
 //! `StringTable` is process-global: JIT-compiled code bakes the table's `Arc`
 //! address as an immediate, and that address must stay valid and identical
-//! across engines that share a compiled `JitCompiler`. See TODO.md for the
-//! remaining custom-type gaps (field access / method-call registry, tuple
-//! column ordering).
+//! across engines that share a compiled `JitCompiler`. Ordered comparisons
+//! must use the table's comparison operation, not the numeric ID.
 //!
 //! The global `StringTable` is shared across all threads. A single `Mutex`
 //! guards both the `to_id` map and `to_val` vector together so that

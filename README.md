@@ -174,6 +174,8 @@ See the [release runbook](docs/requirements/release-automation.md) for commands 
 
 ## Build and verify
 
+See [AGENTS.md](AGENTS.md) for the code map, contributor workflow and JIT review checklist. Each checkout keeps its own build outputs.
+
 The pinned development gates use Rust 1.98.1, edition 2024, resolver 3, GCC and G++ 14.2.0 and two build jobs. Python 3.11+ runs the inventory, traceability and benchmark checks. Set `ASCENT_GCC_BIN` if the native compilers are outside PATH.
 
 ```bash

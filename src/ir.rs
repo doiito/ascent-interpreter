@@ -46,8 +46,8 @@ pub enum IrExpr {
     /// field name as written in source — a decimal digit string for tuple
     /// index access (`"0"`, `"1"`, ...) or an identifier for named-field
     /// access. Only tuple-index access on `Value::Tuple` is currently
-    /// evaluable; named-field access has no representable `Value` target
-    /// (see TODO.md) and evaluates to `None`.
+    /// evaluable. The compiled evaluator reports unsupported named fields
+    /// through `EvalError::UnsupportedExpression`.
     #[cfg(feature = "field-access")]
     Field(Box<IrExpr>, String),
     /// Indexing expression (`x[i]`).

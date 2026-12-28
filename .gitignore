@@ -1,9 +1,11 @@
 # Rust
 target/
 
-# Nix
-result
+# Local environment
+.envrc
 .direnv/
+.normalize/
+*.bundle
 
 # Node (docs)
 node_modules/
@@ -14,8 +16,3 @@ docs/.vitepress/dist/
 .idea/
 .vscode/
 *.swp
-
-# Normalize
-.normalize/*
-!.normalize/config.toml
-!.normalize/memory/

@@ -25,6 +25,8 @@
 
 ### Changed
 
+- Consolidated contributor guidance in `AGENTS.md`. Removed superseded planning notes, the old development shell, the auto-staging hook and worktree scripts that shared build outputs.
+
 - Emit one x86-64 entry per stratum, prepare indices on demand and prune read-only delta variants on both architectures.
 - Skip redundant input replay in the interpreter and pack up to eight input columns on the stack.
 
@@ -84,7 +86,7 @@
 - **Stratum-level JIT** — the entire semi-naive fixpoint loop for a stratum compiles to a single native function; per-rule `call_indirect` dispatch replaced by true inlining (Stages 1–4).
 - **`PackedStorage`** (`specialized` feature, implied by `jit-asm`) — flat `u32` buffer layout for relations whose columns are all representable as 32-bit values (`i32`, `u32`, `bool`, `String`, arbitrary interned types). Eliminates `Value` enum allocation in the JIT hot path.
 - **String interning** — `String` values are interned at insert time to a thread-local table; equality and hashing are integer compares; cloning is `Copy`.
-- **`PackedType::Interned`** — extends `PackedStorage` to interned `String` values via the thread-local `StringTable`, eliminating boxing on the JIT hot path for the string column type. (correction, 2026-09-14: the original wording here claimed this extended to "arbitrary `Hash + Eq` types registered via `TypeRegistry`" and that custom Rust types participate in JIT evaluation. That was never implemented — `HashInternTable` exists in `src/eval/specialized.rs` as an `InternTable` impl but has no call sites, `PackedType::from_type_name` does not route custom type names to it, and `Engine::register_type` only wires constructors/destructors into `TypeRegistry` for the generic `Value::Custom` path, never into `PackedType`/`PackedStorage`. See TODO.md.)
+- **`PackedType::Interned`** — extends `PackedStorage` to interned `String` values via the thread-local `StringTable`, eliminating boxing on the JIT hot path for the string column type. (correction, 2026-09-14: the original wording here claimed this extended to "arbitrary `Hash + Eq` types registered via `TypeRegistry`" and that custom Rust types participate in JIT evaluation. That was never implemented — `HashInternTable` exists in `src/eval/specialized.rs` as an `InternTable` impl but has no call sites, `PackedType::from_type_name` does not route custom type names to it, and `Engine::register_type` only wires constructors/destructors into `TypeRegistry` for the generic `Value::Custom` path, never into `PackedType`/`PackedStorage`.)
 - **Bytecode expression compiler** — `CExpr` trees compile to a flat bytecode (LOAD_VAR, LOAD_CONST, ADD, CMP_EQ, …) evaluated by a tight dispatch loop; replaces tree-walk evaluation.
 - **Incremental evaluation** — `Engine` persists relation state across `run()` calls. Facts are tagged with a `SourceId`; bulk retract/re-assert by source is O(delta). Strata invalidation reruns only affected strata on change; non-monotone strata (negation/aggregation) are cleared and re-derived.
 - **Lattice support** — `Dual<T>` value type with merge-by-key semantics; `?pattern` prefix for lattice value matching in clause heads.

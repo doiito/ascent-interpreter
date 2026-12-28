@@ -735,11 +735,8 @@ impl Engine {
         // generic storage. Now that the type is registered, upgrade any such relation
         // to packed storage so it participates in JIT packed evaluation.
         //
-        // Only relations that are still empty (no tuples inserted yet) are upgraded:
-        // migrating already-inserted `Value` data from generic to packed storage would
-        // require re-packing every existing tuple, which is out of scope for wiring up
-        // eligibility (the normal call order — register types, then insert facts, then
-        // run — never hits this case; see the module doc / TODO.md).
+        // Upgrade only empty relations. Existing tuples keep their original
+        // storage and indices. Register types before inserting facts to opt in.
         #[cfg(feature = "specialized")]
         {
             let candidates: Vec<String> = self

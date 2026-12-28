@@ -1117,7 +1117,7 @@ fn eval_method_call_compiled(
 /// Only numeric tuple-index access on `Value::Tuple` is currently
 /// representable — there is no struct-like `Value` variant with named
 /// fields, so named-field access (`x.foo`) is a genuinely unsupported
-/// expression shape. See TODO.md.
+/// expression shape.
 #[cfg(feature = "field-access")]
 fn eval_field_access(base: &Value, name: &str) -> Result<Option<Value>, EvalError> {
     match name.parse::<usize>() {
