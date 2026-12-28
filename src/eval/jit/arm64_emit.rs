@@ -66,8 +66,14 @@ pub(super) fn compile(
                 relations,
             };
             if recent {
-                for level in 0..rule.clauses.len() {
-                    emitter.variant(Some(level))?;
+                for (level, clause) in rule.clauses.iter().enumerate() {
+                    if rules
+                        .iter()
+                        .flat_map(|r| &r.heads)
+                        .any(|h| h.relation == clause.relation)
+                    {
+                        emitter.variant(Some(level))?;
+                    }
                 }
             } else {
                 emitter.variant(None)?;

@@ -51,3 +51,12 @@ debug = 0
 [profile.bench]
 debug = 2
 strip = "none"
+
+[[bench]]
+name = "stages"
+harness = false
+required-features = ["jit-asm"]
+
+[[bench]]
+name = "joins"
+harness = false

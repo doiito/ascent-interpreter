@@ -60,6 +60,7 @@ pub mod value;
 ))]
 pub use engine::SharedJitCompiler;
 pub use engine::aggregate::AggregateMode;
+pub use engine::binary_join::JoinStats;
 pub use engine::profile::{
     ExecutionPath, ExecutionProfile, RuleProfile, RuleTiming, StratumProfile,
 };
@@ -71,6 +72,6 @@ pub use error::EvalError;
     feature = "jit-asm",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use jit::JitEngagementStats;
+pub use jit::{JitEngagementStats, JitTimings};
 pub use relation::{Relation, SourceId};
 pub use value::{DynValue, OrderedFloat, Tuple, Value};

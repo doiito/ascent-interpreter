@@ -10,11 +10,22 @@ pub mod storage;
 #[cfg(target_arch = "x86_64")]
 mod x64;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use x64::JitCompiler;
+pub(crate) use x64::{Entry, JitCompiler};
 #[cfg(target_arch = "aarch64")]
 mod arm64;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use arm64::{JitCompiler, run};
+
+/// Optional wall-clock totals over the JIT strata in one engine invocation.
+#[derive(Debug, Clone, Default)]
+pub struct JitTimings {
+    /// Validation, cache lookup, lock wait and any code generation.
+    pub prepare: std::time::Duration,
+    /// Initial runtime buffers and indices, including projection cache lookup.
+    pub setup: std::time::Duration,
+    /// Generated loops, callbacks and index maintenance during execution.
+    pub execute: std::time::Duration,
+}
 
 /// Aggregate JIT engagement stats, exposed via `Engine::jit_stats()`.
 ///
@@ -25,6 +36,10 @@ pub(crate) use arm64::{JitCompiler, run};
 pub struct JitEngagementStats {
     /// Number of strata that executed machine code in this run.
     pub compiled_strata: usize,
+    /// Executable buffers added to the compiler in this run.
+    pub emitted_buffers: usize,
+    /// Available when engine profiling is enabled.
+    pub timings: Option<JitTimings>,
     /// Executed strata whose code was reused from a previous compilation.
     pub cache_hits: usize,
     /// Strata that fell back to interpretation: `(stratum_key, rejection reason)`.
@@ -32,6 +47,10 @@ pub struct JitEngagementStats {
 }
 
 impl JitEngagementStats {
+    pub(crate) fn clock(&self) -> Option<std::time::Instant> {
+        self.timings.as_ref().map(|_| std::time::Instant::now())
+    }
+
     pub(crate) fn executed(&mut self, hit: bool) {
         self.compiled_strata += 1;
         self.cache_hits += usize::from(hit);

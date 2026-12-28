@@ -19,7 +19,7 @@ impl std::fmt::Debug for JitCompiler {
 /// The JIT compiler (asm backend only).
 pub struct JitCompiler {
     cache_limit: usize,
-    /// One entry owns both variants and a stable id for the runtime pool.
+    /// Each entry has a stable id for the runtime pool.
     stratum_stage4_fn_cache: FxHashMap<(usize, plan::Signature), Cached>,
     /// Asm-backend stratum buffers: kept alive so the fn_ptr remains valid.
     pub(crate) asm_buffers: Vec<asm_codegen::AsmStratum>,
@@ -47,13 +47,13 @@ pub struct JitCompiler {
 
 struct Cached {
     id: u64,
-    functions: Result<Functions, String>,
+    functions: Result<Entry, String>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Functions {
-    pub packed: packed_helpers::StratumStage4Fn,
-    pub native: Option<packed_helpers::StratumStage4Fn>,
+pub(crate) enum Entry {
+    Packed(packed_helpers::StratumStage4Fn),
+    Native(packed_helpers::StratumStage4Fn),
 }
 
 // Safety: JitCompiler is only accessed from one thread at a time (guarded by Mutex).
@@ -76,15 +76,14 @@ impl JitCompiler {
         }
     }
 
-    /// Both entry points share one signature, one lowering pass and one cache
-    /// lookup. Only the function buffers are retained across engine instances.
+    /// Cache one entry point with its matching runtime layout.
     pub(crate) fn compile(
         &mut self,
         index: usize,
         vars: usize,
         rules: &[&CRule],
         cmps: &[asm_codegen::InternCmp],
-    ) -> Result<((usize, u64), Functions, bool), String> {
+    ) -> Result<((usize, u64), Entry, bool), String> {
         let mut signature = plan::Signature::new(rules, vars);
         for cmp in cmps {
             let mut tables: Vec<_> = cmp.vars.iter().map(|(&id, &ptr)| (id, ptr)).collect();
@@ -119,8 +118,33 @@ impl JitCompiler {
         vars: usize,
         data: &[plan::Rule],
         cmps: &[asm_codegen::InternCmp],
-    ) -> Result<Functions, String> {
+    ) -> Result<Entry, String> {
         let rules: Vec<_> = data.iter().map(plan::Rule::as_ref).collect();
+        // Recursive inner probes need the packed linked-list representation.
+        // Reject them before allocating an assembler or emitting a partial loop.
+        let native_ok = data.iter().all(|r| {
+            r.negations.is_empty()
+                && r.aggregates.is_empty()
+                && r.clauses.iter().skip(1).all(|c| {
+                    !data
+                        .iter()
+                        .flat_map(|r| &r.heads)
+                        .any(|h| h.relation == c.relation)
+                })
+        });
+        if native_ok {
+            let native_rules: Vec<_> = rules.iter().map(|r| (r.0, r.1, r.2)).collect();
+            if let Ok(native) = asm_codegen::codegen_stratum_asm_native(
+                &native_rules,
+                vars,
+                packed_helpers::jit_advance_native as *const () as usize,
+                cmps,
+            ) {
+                let entry = Entry::Native(native.fn_ptr);
+                self.asm_buffers.push(native);
+                return Ok(entry);
+            }
+        }
         let packed = asm_codegen::codegen_stratum_asm(
             &rules,
             vars,
@@ -131,27 +155,8 @@ impl JitCompiler {
             packed_helpers::packed_recent_ptr as *const () as usize,
             cmps,
         )?;
-        let mut functions = Functions {
-            packed: packed.fn_ptr,
-            native: None,
-        };
+        let entry = Entry::Packed(packed.fn_ptr);
         self.asm_buffers.push(packed);
-
-        if data
-            .iter()
-            .all(|r| r.negations.is_empty() && r.aggregates.is_empty())
-        {
-            let native_rules: Vec<_> = rules.iter().map(|r| (r.0, r.1, r.2)).collect();
-            if let Ok(native) = asm_codegen::codegen_stratum_asm_native(
-                &native_rules,
-                vars,
-                packed_helpers::jit_advance_native as *const () as usize,
-                cmps,
-            ) {
-                functions.native = Some(native.fn_ptr);
-                self.asm_buffers.push(native);
-            }
-        }
-        Ok(functions)
+        Ok(entry)
     }
 }

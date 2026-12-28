@@ -41,12 +41,13 @@ def matrix_evidence(targets, matrix=None):
         if line.startswith("| F"):
             key, positive, negative, suite = [s.strip() for s in line.strip("|").split("|")]
             require(key not in requirements and re.fullmatch(r"F\d+-\d+", key)
-                    and positive and negative and suite in targets, f"invalid requirement {key}")
+                    and positive and negative and (suite in targets or suite == "gates"), f"invalid requirement {key}")
             requirements[key] = suite
     expected = {f"F{feature:02}-{n:02}" for feature, count in enumerate((5, 3, 3, 12), 1)
                 for n in range(1, count + 1)}
     expected.update({"F05-01", "F05-02", "F05-06", "F05-07", "F06-01", "F06-02", "F06-03"})
-    backlog = {"F05-03", "F05-04", "F05-05"}
+    expected.update({"F05-03", "F05-04", "F07-01", "F07-02", "F07-03", "F07-04"})
+    backlog = {"F05-05"}
     require(requirements.keys() == expected, "incomplete requirements coverage")
     covered, planned, evidence = set(), set(), set()
     for line in matrix.splitlines():
@@ -59,15 +60,16 @@ def matrix_evidence(targets, matrix=None):
             require(key not in planned and capability in {"P1", "P2"}, f"invalid backlog row: {key}")
             planned.add(key)
             continue
-        require(key.startswith(("F04-", "F05-", "F06-")) and key in requirements and key not in covered
+        require(key.startswith(("F04-", "F05-", "F06-", "F07-")) and key in requirements and key not in covered
                 and status in {"已验证", "部分"}, f"invalid compatibility row: {key}")
         suite = requirements[key]
-        code = Path(f"tests/{suite}.rs").read_text()
-        require(re.fullmatch(r"\w+", test) and re.search(rf"(?m)^fn {test}\(", code)
+        source = Path("scripts/tests/test_gates.py") if suite == "gates" else Path(f"tests/{suite}.rs")
+        prefix = "    def" if suite == "gates" else "fn"
+        require(re.fullmatch(r"\w+", test) and re.search(rf"(?m)^{prefix} {test}\(", source.read_text())
                 and (suite, test) not in evidence, f"invalid test evidence: {key} {suite}/{test}")
         covered.add(key)
         evidence.add((suite, test))
-    require(covered == {key for key in expected if key.startswith(("F04-", "F05-", "F06-"))}
+    require(covered == {key for key in expected if key.startswith(("F04-", "F05-", "F06-", "F07-"))}
             and planned == backlog, "missing compatibility or roadmap row")
     require(("internal", "native_iteration_timeout_stops_even_initial_advance") in evidence,
             "missing native timeout coverage")
@@ -121,7 +123,8 @@ def check_output(targets, log, minimal, evidence=()):
     require(actual == expected, f"invalid test inventory in {log}: {actual.items() ^ expected.items()}")
     required = {(suite, test) for suite, test in evidence if expected.get(suite, 0)}
     if minimal:
-        # Only the native timer test is cfg-gated in the mixed internal suite.
+        # Only native-only evidence is excluded in mixed suites.
+        required.discard(("optimization", "one_buffer_per_executed_stratum"))
         required.discard(("internal", "native_iteration_timeout_stops_even_initial_advance"))
     missing = required - passed
     require(not missing, f"missing passing compatibility evidence: {missing}")
@@ -132,17 +135,18 @@ if __name__ == "__main__":
     suites = inventory()
     if len(sys.argv) == 1:
         check_sources(suites)
-    elif len(sys.argv) == 3 and sys.argv[1] in ("full", "minimal", "asan", "F04-full", "F04-minimal", "F05-full", "F05-minimal"):
+    elif len(sys.argv) == 3 and sys.argv[1] in ("full", "minimal", "asan", "F04-full", "F04-minimal", "F05-full", "F05-minimal", "F07-full", "F07-minimal"):
         evidence = matrix_evidence(suites)
         scope = sys.argv[1].split("-")[0]
         selected = {
             "F04": {"ascent_v081", "ascent_compat", "comparison", "macro_parity",
                     "syntax_parity", "engine", "internal", "cli"},
-            "F05": {"runtime", "cli"},
-            "asan": {"internal", "jit", "production", "ascent_v081", "runtime"},
+            "F05": {"runtime", "cli", "optimization"},
+            "F07": {"cli", "optimization", "jit", "production", "incremental"},
+            "asan": {"internal", "jit", "production", "ascent_v081", "runtime", "optimization"},
         }.get(scope)
         if selected:
             suites = {name: suites[name] for name in selected}
         check_output(suites, sys.argv[2], sys.argv[1].endswith("minimal"), evidence)
     else:
-        raise SystemExit("usage: guard.py [full|minimal|asan|F04-full|F04-minimal|F05-full|F05-minimal LOG]")
+        raise SystemExit("usage: guard.py [full|minimal|asan|F04-full|F04-minimal|F05-full|F05-minimal|F07-full|F07-minimal LOG]")

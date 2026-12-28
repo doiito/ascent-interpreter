@@ -370,3 +370,9 @@ Exceeding the per-stratum bound returns `EvalError::IterationLimitExceeded`. For
 ### Registered sources
 
 Use `SourceRegistry::register("graph::paths", body)` to register declarations and rules, then call `registry.parse("include_source!(graph::paths);")`. Paths are resolved only in that registry. Duplicate names, missing fragments, nested includes and conflicting relation declarations are errors. See the [compatibility matrix](../requirements/ascent-compatibility.md) for the tested subset.
+
+### Parallel join controls
+
+Call `engine.set_join_workers(n)?` with a limit from 1 to 32. Eligible binary i32 equijoins build rule-local snapshots. Each worker reads a disjoint range of the left input. The engine joins all workers and commits results in input order. The default limit is one. Large and skewed outputs may exceed a partition's share of the candidate allowance and fall back to generic evaluation. Use `engine.join_stats()` after a run to check `parallel_evaluations`, `peak_workers` and `capacity_fallbacks`. Use `engine.set_compact_joins(false)` to disable the optimization. See the [design and limits](../requirements/optimization.md).
+
+With profiling enabled, `engine.jit_stats().timings` reports elapsed time in preparation, setup and execution for JIT-enabled builds. The number of new executable buffers is available as `emitted_buffers` even when profiling is disabled.

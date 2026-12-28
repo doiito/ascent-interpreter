@@ -40,15 +40,23 @@ case ${1:-local} in
                 ;;
             F05)
                 python3 -B scripts/guard.py
-                test_matrix F05-full --all-features --test runtime --test cli
-                test_matrix F05-minimal --no-default-features --test runtime --test cli
+                test_matrix F05-full --all-features --test runtime --test cli --test optimization
+                test_matrix F05-minimal --no-default-features --test runtime --test cli --test optimization
                 exit 0
                 ;;
             F06)
                 : "${ASCENT_ARM64_RUNNER:?F06 requires an ARM64 QEMU runner}"
                 exec scripts/check-arm64-cross.sh
                 ;;
-            *) echo "expected F01 through F06" >&2; exit 2 ;;
+            F07)
+                python3 -B scripts/guard.py
+                python3 -B -m unittest discover -s scripts/tests
+                suite=(--test optimization --test cli --test jit --test production --test incremental)
+                test_matrix F07-full --all-features "${suite[@]}"
+                test_matrix F07-minimal --no-default-features "${suite[@]}"
+                exit 0
+                ;;
+            *) echo "expected F01 through F07" >&2; exit 2 ;;
         esac
         cargo test --locked --offline --all-features "${suite[@]}"
         ;;
@@ -64,9 +72,10 @@ case ${1:-local} in
         ;;
     production)
         : "${ASCENT_PERF_BASELINE:?set a reviewed, machine-specific performance baseline}"
+        : "${ASCENT_PERF_CPU:?set a fixed logical CPU}"
         "$0" verified
         ASCENT_ASAN_LEAKS=1 scripts/check-asan.sh
-        "$0" perf --baseline "$ASCENT_PERF_BASELINE"
+        "$0" perf --require-stable --require-quiet --cpu "$ASCENT_PERF_CPU" --baseline "$ASCENT_PERF_BASELINE"
         ;;
-    *) echo "usage: $0 local | feature F01..F06 | verified | perf [--baseline FILE] | production" >&2; exit 2 ;;
+    *) echo "usage: $0 local | feature F01..F07 | verified | perf [--baseline FILE] | production" >&2; exit 2 ;;
 esac

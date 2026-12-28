@@ -28,6 +28,8 @@ export default withMermaid(
             { text: "Architecture", link: "/reference/architecture" },
             { text: "Compatibility", link: "/requirements/ascent-compatibility" },
             { text: "Requirements", link: "/requirements/requirements" },
+            { text: "Optimization design", link: "/requirements/optimization" },
+            { text: "Validation history", link: "/requirements/history" },
             { text: "Release checks", link: "/requirements/release" },
           ],
         },

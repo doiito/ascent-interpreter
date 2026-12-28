@@ -4,7 +4,7 @@ Parse and evaluate [Ascent](https://github.com/s-arash/ascent) Datalog rules at 
 
 [doiito/ascent-interpreter](https://github.com/doiito/ascent-interpreter) is maintained independently from its origin, [pterror/ascent-interpreter](https://github.com/pterror/ascent-interpreter). This repository owns its roadmap, tests and releases. The shared history and licensing remain intact. The reference for language comparisons is [Ascent 0.8.1](https://docs.rs/ascent/0.8.1/ascent/).
 
-**Release status.** This is a development candidate. The latest local run passed 432 full-feature and 297 interpreter-only integration tests on native x86-64 and on ARM64 under QEMU, plus 148 x86-64 sanitizer tests with leak detection enabled. Some graph benchmarks exceeded the 15% regression budget on a shared host. See the [recorded measurements](docs/requirements/history.md) before deploying.
+**Release status.** This is a development candidate. The latest local run passed 443 full-feature and 306 interpreter-only integration tests on native x86-64 and on ARM64 under QEMU, plus 158 x86-64 sanitizer tests with leak detection enabled. Both paired x86-64 comparisons met the 15% regression budget. Both failed the overall variability check on the shared host. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware. See the [recorded measurements](docs/requirements/history.md) before deploying.
 
 ## Quick start
 
@@ -32,6 +32,8 @@ path(x, z) <-- path(x, y), edge(y, z);
 ## Changes in this fork
 
 - **Linux x86-64 and AArch64 JIT.** Shared validation and caching, architecture-specific machine code with dynasmrt 5.1.0, sorted intersections, indexed joins and fully bound anti-joins up to eight columns. AArch64 batches output before committing a round. x86-64 retains native projections and AVX2 paths. Invalid integer divisions and shifts skip the affected result. Short-circuiting is preserved.
+- **Lower cold-start costs.** x86-64 selects one executable entry per accepted stratum. Scans skip unused indices and later probes build the indices they need. Both emitters use the entire stratum's write set to identify recursive inputs, including mutually recursive heads.
+- **Compact and parallel joins.** Eligible interpreted joins over binary i32 relations use contiguous neighbor lists. Optional workers scan disjoint input ranges and preserve the serial result order. The default is one worker.
 - **Predictable fallback.** Unsupported strata run in the interpreter. Use `--jit-stats`, REPL `:jit` or `Engine::jit_stats()` to see the most recent execution, cache hits and rejection reasons. The executed count includes cache hits. Input facts do not inflate rejection counts.
 - **Bounded code reuse.** Independent engines can share a compiler. The default ceiling is 256 cache entries. Once full, it serves existing entries and declines new ones. The x86-64 backend now embeds the tuple set descriptor directly in each relation, eliminating a per-build allocation leak. This cache limit controls entry count only. Tuple storage, indices, compiler metadata and transient results still require a host memory budget.
 - **Incremental maintenance.** Retractions invalidate stale indices and recompute affected recursive and aggregate results, including relations produced by several rules. Use `run_incremental` with the changed input names and retracted input names.
@@ -41,7 +43,18 @@ path(x, z) <-- path(x, y), edge(y, z);
 - **Opt-in aggregate semantics.** Select typed numeric results or register a trusted host aggregate using the Rust API. Indexed group scans use the smallest matching bucket. Invalid method calls in filters propagate errors instead of silently matching extra rows.
 - **Execution controls.** Configure the iteration limit per stratum and an optional elapsed-time limit per run. The timer is cooperative. Large joins, compilation and host callbacks can run past the deadline. Discard partial results on failure and reconstruct from input facts.
 
-The interpreter also supports stratified negation, disjunction, generators, lattices with `Dual`, registered custom types and optional Serde integration. See the [compatibility matrix](docs/requirements/ascent-compatibility.md) for exact coverage, aggregate type differences and deferred work. Parallel evaluation, arbitrary Rust expressions, arbitrary host macros and BYODS storage are outside the current contract.
+The interpreter also supports stratified negation, disjunction, generators, lattices with `Dual`, registered custom types and optional Serde integration. See the [compatibility matrix](docs/requirements/ascent-compatibility.md) for exact coverage, aggregate type differences and deferred work. Cross-stratum parallelism, arbitrary Rust expressions, arbitrary host macros and external BYODS storage are outside the current contract.
+
+### Measured impact
+
+In a paired x86-64 Release comparison with [0fb3de2](https://github.com/doiito/ascent-interpreter/commit/0fb3de20ee8ae8686cda812a787beb7e5314f70b), the longer sampling window produced these medians. Each graph case includes a fresh engine and fact insertion. Hot runs reuse compiled code.
+
+| Workload | Earlier cold JIT | Current cold JIT | Earlier hot JIT | Current hot JIT |
+| --- | ---: | ---: | ---: | ---: |
+| 100-node closure | 497.86 µs | 383.79 µs | 364.32 µs | 333.80 µs |
+| 20-node triangle detection | 122.19 µs | 83.76 µs | 72.96 µs | 52.35 µs |
+
+All four JIT cases stayed within the 10% variability limit in this comparison. Closure interpretation and incremental plan reuse exceeded it in the candidate. A separate synthetic join with 1,048,576 probes and 8,192 results took 7.192 ms with one compact worker and 3.885 ms with four. The single-worker sample had high variability. These numbers describe a shared host and synthetic inputs. See the [full results and failed checks](docs/requirements/history.md) for the limits of this comparison.
 
 ## Embed in Rust
 
@@ -103,6 +116,21 @@ assert!(engine.relation("size").unwrap().contains(&[Value::Usize(2)]));
 
 Each registration belongs to one engine. The callback receives a slice of scalar values for a group and returns zero or one result. Budget memory for the largest group. Use deterministic, order-independent functions and return `EvalError` on failure. Typed and custom aggregation use the interpreter for that stratum. Eligible downstream strata can still run native code. Profiling defaults to off and retains only the latest run.
 
+## Choosing a join path
+
+With JIT enabled, eligible strata run as machine code first. In the interpreter, rules such as `path(x,z) <-- edge(x,y), edge(y,z);` can use a compact adjacency index. The two inputs must be binary i32 relations sharing one variable. The rule may add a fully bound membership test and signed less-than conditions. A single head projects two or three variables. Other shapes use the generic evaluator.
+
+```bash
+target/release/ascent-interpreter --profile --join-workers 4 examples/paths.dl
+target/release/ascent-interpreter --profile --no-compact-joins examples/paths.dl
+```
+
+Use `engine.set_join_workers(4).unwrap()` to request up to four workers or `engine.set_compact_joins(false)` to compare against generic evaluation. The range is 1 to 32. Small joins stay serial, including this example. Each additional partition needs 1,024 left rows. Inspect `engine.join_stats()` for the peak worker count and capacity fallbacks. Concurrent engines each have their own limit.
+
+Indices belong to one rule evaluation. Sparse keys use a map of group numbers. Each input is limited to 1,048,576 rows on this path. A shared allowance of 262,144 candidate rows is divided across partitions. Exceeding a limit discards the candidates and reruns the rule through the generic path. Size the host for the original relations, snapshots, temporary merges, fallback and results.
+
+Use `--profile --jit-stats` to see the number of new executable buffers and three timing totals. Preparation covers validation, cache lookup, lock waits and compilation. Setup includes the first indices and runtime context. Execution includes callbacks and later index maintenance. The Rust equivalents are `engine.jit_stats().emitted_buffers` and `engine.jit_stats().timings`.
+
 ## Interactive use
 
 Enter statements ending in `;`. Run `:help` to list all commands.
@@ -124,6 +152,7 @@ cargo fetch --locked
 scripts/check.sh local
 scripts/check.sh feature F04
 scripts/check.sh feature F05
+scripts/check.sh feature F07
 scripts/check.sh verified
 scripts/check.sh perf
 ```
@@ -135,7 +164,16 @@ export ASCENT_ARM64_RUNNER="$(command -v qemu-aarch64-static)"
 scripts/check.sh feature F06
 ```
 
-The performance gate covers transitive closure and triangle detection in interpreted, cold JIT, shared JIT and Ascent macro modes. Two more cases measure repeated full and incremental evaluation of a 64-rule program. Hot JIT must beat interpretation on both graph workloads. A reviewed, same-machine baseline adds a 15% regression budget. Emulation only supplies functional evidence. Release approval requires native testing on both architectures, leak diagnostics and a reviewed baseline. See the [runtime design](docs/requirements/runtime-design.md), [measurements and limits](docs/requirements/history.md), [release checks](docs/requirements/release.md), [requirements](docs/requirements/requirements.md), [the dual-architecture design](proposal/双架构JIT优化方案.md) and the [changelog](CHANGELOG.md).
+For phase and join measurements, run these benchmarks separately on an idle native host. The first emits paired cold and warm samples. In the second, worker count zero denotes the generic path. Supply a trusted earlier Criterion executable for a paired comparison, and select an available logical CPU.
+
+```bash
+source scripts/env.sh
+cargo bench --locked --offline --profile release --all-features --bench stages
+cargo bench --locked --offline --profile release --all-features --bench joins
+scripts/check.sh perf --reference-binary "$PRIOR_BENCH" --cpu "$ASCENT_PERF_CPU" --require-stable
+```
+
+The performance gate covers transitive closure and triangle detection in interpreted, cold JIT, shared JIT and Ascent macro modes. Two more cases measure repeated full and incremental evaluation of a 64-rule program. Hot JIT must beat interpretation on both graph workloads. A reviewed, same-machine baseline adds a 15% regression budget. For a release baseline, add `--require-quiet` to check the selected core and its hardware threads for competing load before measurement. The production gate requires this check and verifies that both reports use the same pinned CPU and sampling settings, with relative median absolute deviation at most 10% on every workload. Raw samples are retained under `target/measurements`. See the [optimization design](docs/requirements/optimization.md) for limits and methodology. Emulation only supplies functional evidence. Release approval requires native testing on both architectures, leak diagnostics and a reviewed baseline. See the [runtime design](docs/requirements/runtime-design.md), [measurements and limits](docs/requirements/history.md), [release checks](docs/requirements/release.md), [requirements](docs/requirements/requirements.md), [the dual-architecture design](proposal/双架构JIT优化方案.md) and the [changelog](CHANGELOG.md).
 
 ## License
 

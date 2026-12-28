@@ -16,77 +16,10 @@ impl Engine {
         if self.jit.is_none() {
             return Ok(false);
         }
+        let prepare = self.jit_stats.clock();
         if let Err(reason) = crate::eval::jit::plan::validate(rules, &self.relations) {
             self.jit_stats.fallback(stratum_key, reason);
             return Ok(false);
-        }
-
-        // Step 0: mark EDB relations for this stratum.
-        //
-        // A relation is EDB in this stratum if it appears as a clause body but never
-        // as a rule head. EDB relations are stable — their full JIT index can be built
-        // contiguously once before the stratum runs and never rebuilt.
-        {
-            use crate::eval::compiled::CBodyItem;
-            use crate::eval::relation::Relation;
-
-            // Collect all relation names that appear in any head.
-            let head_rels: rustc_hash::FxHashSet<&str> = rules
-                .iter()
-                .flat_map(|r| r.heads.iter().map(|h| h.relation.as_str()))
-                .collect();
-
-            // For each body clause: set is_edb iff not in any head.
-            for rule in rules {
-                for item in &rule.body {
-                    if let CBodyItem::Clause(c) = item {
-                        let is_edb = !head_rels.contains(c.relation.as_str());
-                        if let Some(Relation::Packed(ps)) = self.relations.get_mut(&c.relation) {
-                            ps.jit_is_edb = is_edb;
-                        }
-                    }
-                }
-            }
-
-            // Set jit_is_sink: true for relations that are head-only across the ENTIRE
-            // program (never appear as a body clause in any rule). Using program-wide
-            // analysis avoids marking a relation as a sink in one stratum when it will
-            // be probed as a body clause in a later stratum.
-            {
-                let strat = self
-                    .stratification
-                    .as_ref()
-                    .expect("execution plan must be initialized");
-                for rel_name in &head_rels {
-                    if let Some(Relation::Packed(ps)) = self.relations.get_mut(*rel_name) {
-                        ps.jit_is_sink = !strat.program_reads.contains(*rel_name);
-                    }
-                }
-            }
-
-            // If an EDB relation already has a JIT index that was built with
-            // `jit_is_edb = false` (tuple-index vals, from a prior fact stratum),
-            // rebuild it contiguously NOW in EDB col-value mode before
-            // `build_stratum_stage4_runtime` reads the index pointers.
-            //
-            // The index format depends on `jit_is_edb` at build time:
-            //   jit_is_edb=false → vals are tuple indices (standard mode)
-            //   jit_is_edb=true  → vals are column values (EDB col-value mode)
-            // The asm JIT selects the mode by `!is_rec[level]`, which must
-            // match the index format.  If the index was built before `jit_is_edb` was
-            // set, the format is wrong and must be rebuilt.
-            //
-            // We detect the stale format by checking `jit_index_is_edb_fmt`:
-            // false = index was last built with jit_is_edb=false (or not built yet).
-            for rel in self.relations.values_mut() {
-                if let Relation::Packed(ps) = rel
-                    && ps.jit_is_edb
-                    && !ps.jit_index_is_edb_fmt
-                {
-                    ps.jit_full_indexed_count = 0;
-                    ps.update_jit_indices();
-                }
-            }
         }
 
         // Step 0b: build per-rule interned variable info for JIT ordering comparisons.
@@ -129,13 +62,16 @@ impl Engine {
                 .collect()
         };
 
-        // Step 1: compile both entry points under a single cache lookup.
+        // Step 1: select one entry point and its matching context layout.
         let (pool_key, functions, hit) = {
             let Some(jit_cell) = self.jit.as_ref() else {
                 return Ok(false);
             };
             let mut jit = jit_cell.lock().unwrap_or_else(|e| e.into_inner());
-            match jit.compile(stratum_key, self.var_count, rules, &intern_cmps) {
+            let before = jit.asm_buffers.len();
+            let result = jit.compile(stratum_key, self.var_count, rules, &intern_cmps);
+            self.jit_stats.emitted_buffers += jit.asm_buffers.len() - before;
+            match result {
                 Ok(compiled) => compiled,
                 Err(reason) => {
                     self.jit_stats.fallback(stratum_key, reason);
@@ -143,75 +79,118 @@ impl Engine {
                 }
             }
         };
-        let stage4_fn = functions.packed;
-        let stage4_native_fn = functions.native;
-        let native_fn_available = stage4_native_fn.is_some();
-
-        // Step 2: build or repopulate the runtime context if not yet cached.
-        if self
-            .stratum_stage4_cache
-            .get(&stratum_key)
-            .is_some_and(|rt| rt.pool_key != pool_key)
-        {
-            self.stratum_stage4_cache.remove(&stratum_key);
+        if let Some(start) = prepare {
+            self.jit_stats.timings.as_mut().unwrap().prepare += start.elapsed();
         }
-        if !self.stratum_stage4_cache.contains_key(&stratum_key) {
-            // Pre-size jit_indices BEFORE building or repopulating the runtime so that
-            // JitLookupHandle::from_index (called in both build and repopulate) captures
-            // the post-reserve entries_ptr.  If we reserved after, the handle would hold
-            // a dangling pointer into the freed pre-reserve allocation → SIGSEGV.
-            let pool_runtime = if let Some(jit_cell) = self.jit.as_ref() {
-                let mut jit = jit_cell.lock().unwrap_or_else(|e| e.into_inner());
-                if !jit.tuple_count_hints.is_empty() {
-                    use crate::eval::relation::Relation;
-                    for rule in rules {
-                        for head in &rule.heads {
-                            if let Some(&count_hint) =
-                                jit.tuple_count_hints.get(head.relation.as_str())
-                                && let Some(Relation::Packed(ps)) =
-                                    self.relations.get_mut(&head.relation)
-                            {
-                                for idx in &mut ps.jit_indices {
-                                    idx.reserve(count_hint as usize);
+        let setup = self.jit_stats.clock();
+        use crate::eval::jit::Entry;
+        let strat = self.stratification.as_ref().expect("active plan");
+        let heads = &strat.scc_writes[stratum_key];
+        // Only inner scans can probe an index. Keep the scan and output flags
+        // local to the current stratum, including when a relation changes roles.
+        let mut probes: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        for rule in rules {
+            let mut first = true;
+            for item in &rule.body {
+                if let CBodyItem::Clause(clause) = item {
+                    let cols = probes.entry(&clause.relation).or_default();
+                    if !first
+                        && let Some(&col) = clause.bound_cols.first()
+                        && !cols.contains(&col)
+                    {
+                        cols.push(col);
+                    }
+                    first = false;
+                }
+            }
+        }
+        for name in heads {
+            if let Some(Relation::Packed(ps)) = self.relations.get_mut(name) {
+                ps.jit_is_sink = !strat.program_reads.contains(name);
+                ps.jit_is_edb = false;
+                if !probes.contains_key(name.as_str()) {
+                    ps.jit_probe_cols.clear();
+                }
+            }
+        }
+        for (name, cols) in probes {
+            if let Some(Relation::Packed(ps)) = self.relations.get_mut(name) {
+                ps.jit_is_edb = !heads.contains(name);
+                ps.jit_is_sink = false;
+                if matches!(functions, Entry::Packed(_)) {
+                    ps.prepare_probes(cols);
+                }
+            }
+        }
+        let mut native = if matches!(functions, Entry::Native(_)) {
+            let Some(runtime) = self.build_stratum_stage4_native_runtime(rules) else {
+                self.jit_stats
+                    .fallback(stratum_key, "native context unavailable".into());
+                return Ok(false);
+            };
+            Some(runtime)
+        } else {
+            // Step 2: build or repopulate the runtime context if not yet cached.
+            if self
+                .stratum_stage4_cache
+                .get(&stratum_key)
+                .is_some_and(|rt| rt.pool_key != pool_key)
+            {
+                self.stratum_stage4_cache.remove(&stratum_key);
+            }
+            if !self.stratum_stage4_cache.contains_key(&stratum_key) {
+                // Pre-size jit_indices BEFORE building or repopulating the runtime so that
+                // JitLookupHandle::from_index (called in both build and repopulate) captures
+                // the post-reserve entries_ptr.  If we reserved after, the handle would hold
+                // a dangling pointer into the freed pre-reserve allocation → SIGSEGV.
+                let pool_runtime = if let Some(jit_cell) = self.jit.as_ref() {
+                    let mut jit = jit_cell.lock().unwrap_or_else(|e| e.into_inner());
+                    if !jit.tuple_count_hints.is_empty() {
+                        use crate::eval::relation::Relation;
+                        for rule in rules {
+                            for head in &rule.heads {
+                                if let Some(&count_hint) =
+                                    jit.tuple_count_hints.get(head.relation.as_str())
+                                    && let Some(Relation::Packed(ps)) =
+                                        self.relations.get_mut(&head.relation)
+                                {
+                                    for &col in &ps.jit_probe_cols {
+                                        ps.jit_indices[col].reserve(count_hint as usize);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                // Also try the pool: if a prior engine returned its runtime, we can
-                // repopulate in-place (pointer writes only, zero allocations).
-                // Use pool_key (includes fingerprint) so we never recycle a runtime from
-                // a structurally different stratum of another program.
-                jit.stratum_runtime_pool.remove(&pool_key)
-            } else {
-                None
-            };
+                    // Also try the pool: if a prior engine returned its runtime, we can
+                    // repopulate in-place (pointer writes only, zero allocations).
+                    // Use pool_key (includes fingerprint) so we never recycle a runtime from
+                    // a structurally different stratum of another program.
+                    jit.stratum_runtime_pool.remove(&pool_key)
+                } else {
+                    None
+                };
 
-            let runtime = if let Some(mut rt) = pool_runtime
-                && self.repopulate_runtime(&mut rt)
-            {
-                // Pool hit: pointer writes only, zero allocations.
-                rt
-            } else {
-                // Pool miss or non-repopulatable (native path): build fresh.
-                match self.build_stratum_stage4_runtime(rules, native_fn_available, pool_key) {
-                    Some(r) => r,
-                    None => {
-                        self.jit_stats
-                            .fallback(stratum_key, "stage4 runtime construction failed".into());
-                        return Ok(false);
+                let runtime = if let Some(mut rt) = pool_runtime
+                    && self.repopulate_runtime(&mut rt)
+                {
+                    // Pool hit: pointer writes only, zero allocations.
+                    rt
+                } else {
+                    // Pool miss or non-repopulatable (native path): build fresh.
+                    match self.build_stratum_stage4_runtime(rules, pool_key) {
+                        Some(r) => r,
+                        None => {
+                            self.jit_stats
+                                .fallback(stratum_key, "stage4 runtime construction failed".into());
+                            return Ok(false);
+                        }
                     }
-                }
-            };
-            self.stratum_stage4_cache.insert(stratum_key, runtime);
-        }
+                };
+                self.stratum_stage4_cache.insert(stratum_key, runtime);
+            }
 
-        // Step 3: call the stratum function.
-        // If the native runtime is available AND the native function compiled successfully,
-        // use the native path (zero read-side Rust callbacks).
-        // Otherwise fall back to the old path.
-        let runtime = self.stratum_stage4_cache.get_mut(&stratum_key).unwrap();
-
+            None
+        };
         // Step 3a: pre-size IDB head relations using hints from a previous run.
         // Avoids 6–8 dedup reallocs and ~13 packed_data/delta reallocs on each
         // fresh-engine iteration, eliminating malloc/memmove overhead.
@@ -256,26 +235,42 @@ impl Engine {
             }
         }
 
+        if let Some(start) = setup {
+            self.jit_stats.timings.as_mut().unwrap().setup += start.elapsed();
+        }
+        let execute = self.jit_stats.clock();
         self.jit_stats.executed(hit);
         self.timer.check()?;
-        if let (Some(native_fn), Some(native_runtime)) =
-            (stage4_native_fn, runtime.stage4_native_runtime.as_mut())
-        {
-            // The native fn takes *mut StratumStage4NativeCtx, but StratumStage4Fn
-            // is typed as *mut StratumStage4Ctx. Both are opaque pointers at the ABI
-            // level; transmute is safe here since we know which ctx the fn expects.
-            type NativeFn =
-                unsafe extern "C" fn(*mut crate::eval::jit::packed_helpers::StratumStage4NativeCtx);
-            let native_fn_typed: NativeFn = unsafe { std::mem::transmute(native_fn) };
-            native_runtime.ctx.iterations =
-                crate::eval::jit::Iterations::new(self.max_iterations, true, self.timer);
-            unsafe { native_fn_typed(&raw mut *native_runtime.ctx) };
-            native_runtime.ctx.iterations.check()?;
-        } else {
-            runtime.stage4_ctx.iterations =
-                crate::eval::jit::Iterations::new(self.max_iterations, false, self.timer);
-            unsafe { stage4_fn(&raw mut *runtime.stage4_ctx) };
-            runtime.stage4_ctx.iterations.check()?;
+        match functions {
+            Entry::Native(native_fn) => {
+                let native_runtime = native.as_mut().expect("matching native context");
+                // The native fn takes *mut StratumStage4NativeCtx, but StratumStage4Fn
+                // is typed as *mut StratumStage4Ctx. Both are opaque pointers at the ABI
+                // level; transmute is safe here since we know which ctx the fn expects.
+                type NativeFn = unsafe extern "C" fn(
+                    *mut crate::eval::jit::packed_helpers::StratumStage4NativeCtx,
+                );
+                let native_fn_typed: NativeFn = unsafe { std::mem::transmute(native_fn) };
+                native_runtime.ctx.iterations =
+                    crate::eval::jit::Iterations::new(self.max_iterations, true, self.timer);
+                unsafe { native_fn_typed(&raw mut *native_runtime.ctx) };
+                native_runtime.ctx.iterations.check()?;
+            }
+            Entry::Packed(stage4_fn) => {
+                let runtime = self
+                    .stratum_stage4_cache
+                    .get_mut(&stratum_key)
+                    .expect("matching packed context");
+                runtime.stage4_ctx.iterations =
+                    crate::eval::jit::Iterations::new(self.max_iterations, false, self.timer);
+                // SAFETY: the compiler selected the packed ABI and all context
+                // pointers were refreshed after index preparation.
+                unsafe { stage4_fn(&raw mut *runtime.stage4_ctx) };
+                runtime.stage4_ctx.iterations.check()?;
+            }
+        }
+        if let Some(start) = execute {
+            self.jit_stats.timings.as_mut().unwrap().execute += start.elapsed();
         }
         self.update_dedup_cap_hints(rules);
         Ok(true)
@@ -326,27 +321,12 @@ impl Engine {
     fn build_stratum_stage4_runtime(
         &mut self,
         rules: &[&CRule],
-        native_fn_available: bool,
         pool_key: (usize, u64),
     ) -> Option<StratumStage4Runtime> {
         use crate::eval::jit::packed_helpers::{LookupSpec, PackedJitContextV3, StratumStage4Ctx};
         use crate::eval::jit_index::JitLookupHandle;
         use crate::eval::relation::Relation;
         use crate::eval::specialized::PackedStorage;
-
-        // Rebuild stale JIT indices before building handles: asm-native strata may have
-        // skipped update_jit_indices(), leaving jit_indices/jit_recent_indices stale for IDB rels.
-        if !native_fn_available {
-            for rule in rules {
-                for item in &rule.body {
-                    if let CBodyItem::Clause(c) = item
-                        && let Some(Relation::Packed(ps)) = self.relations.get_mut(&c.relation)
-                    {
-                        ps.update_jit_indices();
-                    }
-                }
-            }
-        }
 
         let mut per_rule_clause_rels: Vec<Box<[*const PackedStorage]>> = Vec::new();
         let mut per_rule_head_rels: Vec<Box<[*mut PackedStorage]>> = Vec::new();
@@ -554,10 +534,13 @@ impl Engine {
             ctx.lookup_handles = unsafe { handles_box.as_mut_ptr().add(offset) };
         }
 
-        // All packed rels for advance() (with parallel name collection for pool refresh).
+        // Advance only writable relations. All other inputs were consumed
+        // in full and have no recent variants in this stratum.
+        let written = &self.stratification.as_ref()?.scc_writes[pool_key.0];
         let (ri_all_rel_names, all_rels): (Vec<String>, Vec<*mut PackedStorage>) = self
             .relations
             .iter()
+            .filter(|(name, _)| written.contains(*name))
             .filter_map(|(name, rel)| match rel {
                 Relation::Packed(p) => Some((
                     name.clone(),
@@ -591,29 +574,12 @@ impl Engine {
             _pad5: 0,
         });
 
-        // Build the native runtime only when the asm native fn actually compiled.
-        // Skipping this when native_fn_available=false avoids initializing jit_native on
-        // every PackedStorage, which would then be rebuilt on every fixpoint iteration even
-        // though the native asm path is never used (e.g. fibonacci unsupported exprs).
-        let native_runtime = if native_fn_available {
-            self.build_stratum_stage4_native_runtime(rules)
-        } else {
-            None
+        let refresh_info = StratumStage4RefreshInfo {
+            all_rel_names: ri_all_rel_names.into_boxed_slice(),
+            lookup_spec_rel_names: ri_spec_rel_names.into_boxed_slice(),
+            clause_rel_names: ri_clause_rel_names,
+            head_rel_names: ri_head_rel_names,
         };
-
-        // Pool refresh info: only available for non-native path (native has additional
-        // raw pointers in stage4_native_runtime that would also need updating on reuse).
-        let refresh_info = if native_runtime.is_none() {
-            Some(StratumStage4RefreshInfo {
-                all_rel_names: ri_all_rel_names.into_boxed_slice(),
-                lookup_spec_rel_names: ri_spec_rel_names.into_boxed_slice(),
-                clause_rel_names: ri_clause_rel_names,
-                head_rel_names: ri_head_rel_names,
-            })
-        } else {
-            None
-        };
-
         Some(StratumStage4Runtime {
             pool_key,
             stage4_ctx,
@@ -625,7 +591,6 @@ impl Engine {
             _per_rule_dedup_handles: per_rule_dedup_handles,
             _handles_buf: handles_box,
             _lookup_specs: specs_box,
-            stage4_native_runtime: native_runtime,
             refresh_info,
         })
     }
@@ -643,9 +608,7 @@ impl Engine {
         use crate::eval::jit_index::JitLookupHandle;
         use crate::eval::relation::Relation;
 
-        let Some(info) = rt.refresh_info.as_ref() else {
-            return false;
-        };
+        let info = &rt.refresh_info;
 
         // 1. Update _all_rels
         for (slot, name) in rt._all_rels.iter_mut().zip(info.all_rel_names.iter()) {
@@ -708,30 +671,6 @@ impl Engine {
             // ctx.head_dedup_handles already points into dedup_box (Box didn't move). ✓
         }
 
-        // 4. Update jit_indices for clause relations (needed before rebuilding handles_buf).
-        //    If jit_indices is empty (fresh engine), pre-create with capacity reserved by the
-        //    step-2 pre-size (count_hint already applied to the JitHashIndex if it existed;
-        //    for a fresh engine the reserve was a no-op, so pre-grow here before inserting).
-        for clause_names in info.clause_rel_names.iter() {
-            for name in clause_names.iter() {
-                if let Some(Relation::Packed(ps)) = self.relations.get_mut(name.as_str()) {
-                    // Ensure jit_indices exists with pre-reserved capacity before inserting.
-                    if ps.jit_indices.is_empty() && ps.count > 0 && ps.arity > 0 {
-                        ps.jit_indices = (0..ps.arity)
-                            .map(|_| {
-                                let mut idx = crate::eval::jit_index::JitHashIndex::empty();
-                                // Pre-reserve to avoid rehash cascade during update_jit_indices.
-                                // count+1 ensures enough capacity even before reserve hint is known.
-                                idx.reserve(ps.count + 1);
-                                idx
-                            })
-                            .collect();
-                    }
-                    ps.update_jit_indices();
-                }
-            }
-        }
-
         // 5. Rebuild _handles_buf from new jit_indices.
         //    Non-native path runs full-variant body BEFORE first advance_s4 call,
         //    so stale handle entries would be dereferenced → must be refreshed here.
@@ -763,7 +702,6 @@ impl Engine {
     /// all backing allocations.  `jit_advance_native` refreshes the pointer buffers
     /// after each `advance_jit()` call.
     ///
-    /// TODO: compile native JIT function (Step 4)
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     fn build_stratum_stage4_native_runtime(
         &mut self,
@@ -791,30 +729,40 @@ impl Engine {
             // so cache lookups/updates don't conflict with the relation borrow.
             let jit_arc = self.jit.as_ref().map(Arc::clone);
 
-            let all_rels: Vec<String> = rules
+            let indexed: FxHashSet<&str> = rules
+                .iter()
+                .flat_map(|r| {
+                    r.body
+                        .iter()
+                        .filter_map(|item| match item {
+                            CBodyItem::Clause(c) => Some(c.relation.as_str()),
+                            _ => None,
+                        })
+                        .skip(1)
+                })
+                .collect();
+            let all_rels: FxHashSet<&str> = rules
                 .iter()
                 .flat_map(|r| {
                     r.body
                         .iter()
                         .filter_map(|item| {
                             if let CBodyItem::Clause(c) = item {
-                                Some(c.relation.clone())
+                                Some(c.relation.as_str())
                             } else {
                                 None
                             }
                         })
-                        .chain(r.heads.iter().map(|h| h.relation.clone()))
+                        .chain(r.heads.iter().map(|h| h.relation.as_str()))
                 })
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
                 .collect();
-            for name in &all_rels {
+            for name in all_rels {
                 if let Some(Relation::Packed(ps)) = self.relations.get_mut(name) {
-                    if ps.jit_is_edb
-                        && ps
-                            .jit_native
-                            .as_ref()
-                            .is_some_and(|native| native.total_built_count != ps.count)
+                    let needs_indices = ps.jit_is_edb && indexed.contains(name);
+                    if ps
+                        .jit_native
+                        .as_ref()
+                        .is_some_and(|native| native.total_built_count != ps.count)
                     {
                         ps.jit_native = None;
                     }
@@ -830,7 +778,7 @@ impl Engine {
                         // JitRelData (with JitColIndex) can be reused across Engine instances
                         // when the same facts are loaded (same count + same data hash).
                         // Saves O(n log n) sort + JitColIndex rebuild per hot-bench iteration.
-                        let native = if ps.jit_is_edb && !ps.jit_is_sink && ps.arity > 0 {
+                        let native = if needs_indices {
                             if let Some(arc) = &jit_arc {
                                 let arity = ps.arity;
                                 let count = ps.count;
@@ -872,7 +820,7 @@ impl Engine {
                                     ps.build_native_projection_with_total(cached_total)
                                 } else {
                                     // Cache miss: build normally, then populate cache.
-                                    let native = ps.build_native_projection();
+                                    let native = ps.build_projection(needs_indices);
                                     {
                                         let total_clone = unsafe {
                                             crate::eval::jit::storage::clone_jit_rel_data_with_indices(
@@ -880,16 +828,18 @@ impl Engine {
                                             )
                                         };
                                         let mut jit = arc.lock().unwrap_or_else(|e| e.into_inner());
-                                        jit.edb_native_total_cache
-                                            .insert(name.clone(), (count, data_hash, total_clone));
+                                        jit.edb_native_total_cache.insert(
+                                            name.to_owned(),
+                                            (count, data_hash, total_clone),
+                                        );
                                     }
                                     native
                                 }
                             } else {
-                                ps.build_native_projection()
+                                ps.build_projection(needs_indices)
                             }
                         } else {
-                            ps.build_native_projection()
+                            ps.build_projection(needs_indices)
                         };
                         ps.jit_native = Some(native);
                     } else {
@@ -904,9 +854,8 @@ impl Engine {
                         if !ps.delta.is_empty() {
                             ps.advance_jit_skip_hash_indices();
                         }
-                        let needs_indices = ps.jit_is_edb && !ps.jit_is_sink;
                         if needs_indices && !ps.jit_native.as_ref().unwrap().build_indices {
-                            ps.jit_native = Some(ps.build_native_projection());
+                            ps.jit_native = Some(ps.build_projection(needs_indices));
                         }
                     }
                 }

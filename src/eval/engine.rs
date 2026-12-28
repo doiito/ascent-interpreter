@@ -1,5 +1,7 @@
 //! Semi-naive evaluation engine.
 
+#[path = "binary_join.rs"]
+pub(super) mod binary_join;
 #[path = "profile.rs"]
 pub(super) mod profile;
 #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
@@ -423,11 +425,8 @@ pub(crate) struct StratumStage4Runtime {
     _handles_buf: Box<[crate::eval::jit_index::JitLookupHandle]>,
     /// Lookup specs parallel to _handles_buf; stage4_ctx.lookup_specs points into this.
     _lookup_specs: Box<[crate::eval::jit::packed_helpers::LookupSpec]>,
-    /// Optional native fast-path runtime (Step 3). `None` if any relation lacks `jit_native`.
-    stage4_native_runtime: Option<crate::eval::jit::packed_helpers::StratumStage4NativeRuntime>,
-    /// Present when this runtime was built with pooling support (stage4_native_runtime is None).
-    /// Used to repopulate pointer slots for a new engine without re-allocating.
-    refresh_info: Option<StratumStage4RefreshInfo>,
+    /// Names used to replace all raw pointers on a pool hit.
+    refresh_info: StratumStage4RefreshInfo,
 }
 
 #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
@@ -486,6 +485,7 @@ pub struct Engine {
     /// Cached stratification for incremental re-runs.
     stratification: Option<Rc<Stratification>>,
     profile: Option<ExecutionProfile>,
+    joins: binary_join::Config,
     aggregates: aggregate::Registry,
     /// JIT compiler for rule bodies (optional, feature-gated).
     /// `Arc<Mutex<_>>` allows sharing a pre-compiled JIT across Engine instances.
@@ -582,6 +582,7 @@ impl Engine {
             current_source: SourceId::ANONYMOUS,
             stratification: None,
             profile: None,
+            joins: Default::default(),
             aggregates: aggregate::Registry::default(),
             #[cfg(all(
                 feature = "jit-asm",
@@ -964,6 +965,7 @@ impl Engine {
     }
 
     fn begin_run(&mut self) {
+        self.joins.stats = Default::default();
         self.timer = RunTimer::start(self.timeout);
         if let Some(profile) = &mut self.profile {
             profile.strata.clear();
@@ -976,6 +978,9 @@ impl Engine {
         ))]
         {
             self.jit_stats = Default::default();
+            if self.profile.is_some() {
+                self.jit_stats.timings = Some(Default::default());
+            }
         }
         #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
         self.stratum_stage4_cache.clear();
@@ -1259,11 +1264,17 @@ impl Engine {
         // Initial iteration: evaluate all rules once
         self.interpret_rules(rules, false)?;
 
-        // Advance all relations
+        // The full pass consumed all external inputs. Replaying their
+        // deltas repeats every read-only join and rebuilds unused indices.
+        let strat = self.stratification.as_ref().expect("active execution plan");
+        let writes = &strat.scc_writes[scc_key];
         let mut changed = false;
-        for rel in self.relations.values_mut() {
-            if rel.advance() {
-                changed = true;
+        for (name, rel) in &mut self.relations {
+            if writes.contains(name) {
+                changed |= rel.advance();
+            } else {
+                changed |= rel.has_delta();
+                rel.finish_input();
             }
         }
 
@@ -1378,6 +1389,9 @@ impl Engine {
             return Ok(());
         }
 
+        if self.joins.enabled && self.binary_join(rule, use_recent)? {
+            return Ok(());
+        }
         let derived = self.derive_tuples(rule, use_recent);
 
         if let Some(err) = self.pending_error.borrow_mut().take() {

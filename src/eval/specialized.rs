@@ -305,6 +305,9 @@ pub struct PackedStorage {
     /// Number of tuples already indexed into jit_indices (for incremental update).
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) jit_full_indexed_count: usize,
+    /// Inner-clause lookup columns for the active packed stratum.
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+    pub(crate) jit_probe_cols: Vec<usize>,
     /// True if this relation is EDB in the current stratum (never written by any rule head).
     ///
     /// When true, `update_jit_indices` builds the full index contiguously ONCE and then
@@ -354,6 +357,8 @@ impl PackedStorage {
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_full_indexed_count: 0,
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+            jit_probe_cols: Vec::new(),
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_is_edb: false,
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_is_sink: false,
@@ -373,15 +378,17 @@ impl PackedStorage {
     /// - `new`:    empty write buffer with initial capacity 64 tuples.
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) fn build_native_projection(&self) -> crate::eval::jit::storage::JitNativeRelData {
+        self.build_projection(self.jit_is_edb && !self.jit_is_sink)
+    }
+
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+    pub(crate) fn build_projection(
+        &self,
+        build_indices: bool,
+    ) -> crate::eval::jit::storage::JitNativeRelData {
         use crate::eval::jit::storage::{JitNativeRelData, JitRelData};
 
         let arity = self.arity;
-        // JitColIndex is only used for inner scans in the asm native path.
-        // The native path enforces that inner-scan relations must be EDB (IDB inner clauses
-        // are rejected — see asm_codegen.rs "asm native: clause N is IDB" error).
-        // Therefore, only EDB, non-sink relations need JitColIndex; all other relations
-        // (IDB, sink) can skip the O(n log n) sort + index build entirely.
-        let build_indices = self.jit_is_edb && !self.jit_is_sink;
         let total_slice = &self.packed_data[0..self.count * arity.max(1)];
 
         // Gather recent tuples into a contiguous slice.
@@ -590,13 +597,29 @@ impl PackedStorage {
         // Sync any lazily-inserted (JIT-path) tuples so that idx stays consistent.
         self.ensure_interp_synced();
 
-        let Some(packed) = self.pack_tuple(&tuple) else {
-            return Err(tuple);
+        // Most input relations fit in a small stack buffer. Wide relations
+        // retain the unbounded packing path.
+        let mut words = [0u32; 8];
+        let heap;
+        let packed = if self.arity <= words.len() {
+            for ((dst, ty), value) in words.iter_mut().zip(&self.col_types).zip(&tuple) {
+                let Some(word) = ty.pack(value) else {
+                    return Err(tuple);
+                };
+                *dst = word;
+            }
+            &words[..self.arity]
+        } else {
+            let Some(values) = self.pack_tuple(&tuple) else {
+                return Err(tuple);
+            };
+            heap = values;
+            heap.as_slice()
         };
 
         // Dedup via jit_dedup (also probed inline by JIT code)
-        let hash = crate::eval::jit_index::jit_dedup_hash(&packed);
-        if !self.jit_dedup.insert_if_new(hash, &packed) {
+        let hash = crate::eval::jit_index::jit_dedup_hash(packed);
+        if !self.jit_dedup.insert_if_new(hash, packed) {
             return Ok(false);
         }
 
@@ -606,7 +629,7 @@ impl PackedStorage {
             self.indices[col].entry(p).or_default().push(idx);
         }
         self.value_data.extend(tuple);
-        self.packed_data.extend(packed);
+        self.packed_data.extend_from_slice(packed);
         self.source_tags.push(source);
         self.count += 1;
         self.interp_synced_count = self.count;
@@ -726,8 +749,6 @@ impl PackedStorage {
                 self.recent_col_indices[col].entry(p).or_default().push(idx);
             }
         }
-        #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
-        self.update_jit_indices();
         had_delta
     }
 
@@ -967,124 +988,80 @@ impl PackedStorage {
                 self.recent_col_indices[col].entry(p).or_default().push(idx);
             }
         }
-        #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
-        self.update_jit_indices();
         had_delta
     }
 
-    /// Update `jit_indices` and rebuild `jit_recent_indices` using contiguous mode for all relations.
-    ///
-    /// All relations (EDB and derived) now use `build_contiguous`, eliminating linked-list
-    /// pointer chasing in the value loop. The full index is rebuilt whenever new tuples
-    /// have been added since the last build.
-    ///
-    /// Must be called after `advance()` / `advance_peek()` to keep JIT handles fresh.
+    /// Prepare the current stratum before publishing any lookup handles.
+    /// A role transition changes the format even when the row count is unchanged.
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+    pub(crate) fn prepare_probes(&mut self, cols: Vec<usize>) {
+        if self.jit_probe_cols != cols
+            || self.jit_index_is_edb_fmt != self.jit_is_edb
+            || self.jit_indices.len() != self.arity
+        {
+            self.jit_indices = (0..self.arity)
+                .map(|_| crate::eval::jit_index::JitHashIndex::empty())
+                .collect();
+            self.jit_recent_indices = (0..self.arity)
+                .map(|_| crate::eval::jit_index::JitHashIndex::empty())
+                .collect();
+            self.jit_full_indexed_count = 0;
+            self.jit_probe_cols = cols;
+            self.jit_index_is_edb_fmt = self.jit_is_edb;
+        }
+        self.update_jit_indices();
+    }
+
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) fn update_jit_indices(&mut self) {
-        if self.jit_is_sink {
-            return;
-        }
-        // ── Full index ───────────────────────────────────────────────────────
-        // EDB: one-time build using contiguous mode (col-value for arity-2).
-        // Derived: incremental linked-list insertion (O(delta) per advance).
-        if self.jit_full_indexed_count < self.count {
-            if self.jit_is_edb {
-                self.jit_indices = (0..self.arity)
-                    .map(|col| {
-                        let pairs: Vec<(u32, u32)> = (0..self.count)
-                            .map(|idx| {
-                                let key = self.packed_data[idx * self.arity + col];
-                                let val = if self.arity == 2 {
-                                    // EDB arity-2: col-value mode (free col data directly).
-                                    self.packed_data[idx * 2 + (1 - col)]
-                                } else {
-                                    idx as u32
-                                };
-                                (key, val)
-                            })
-                            .collect();
-                        crate::eval::jit_index::JitHashIndex::build_contiguous(&pairs)
-                    })
-                    .collect();
-                self.jit_index_is_edb_fmt = true;
-            } else {
-                if self.jit_indices.is_empty() {
-                    self.jit_indices = (0..self.arity)
-                        .map(|_| crate::eval::jit_index::JitHashIndex::empty())
-                        .collect();
-                }
-                for idx in self.jit_full_indexed_count..self.count {
-                    let base = idx * self.arity;
-                    if self.arity == 2 {
-                        // Col-value linked-list for arity-2 derived: store the other
-                        // column's value directly, eliminating a packed_data_ptr call
-                        // per inner-loop match in gen_index_scan_v3.
-                        self.jit_indices[0]
-                            .insert(self.packed_data[base], self.packed_data[base + 1]);
-                        self.jit_indices[1]
-                            .insert(self.packed_data[base + 1], self.packed_data[base]);
-                    } else {
-                        for col in 0..self.arity {
-                            self.jit_indices[col].insert(self.packed_data[base + col], idx as u32);
-                        }
-                    }
-                }
-                self.jit_index_is_edb_fmt = false;
-            }
-            self.jit_full_indexed_count = self.count;
-        }
-
-        // ── Recent index: always rebuild from current recent set ─────────────
         let arity = self.arity;
-        let is_edb = self.jit_is_edb;
-        if self.jit_recent_indices.len() != arity {
-            self.jit_recent_indices
-                .resize_with(arity, crate::eval::jit_index::JitHashIndex::empty);
-        }
-        if is_edb {
-            for col in 0..arity {
-                let pairs: Vec<(u32, u32)> = self
-                    .recent
-                    .iter()
-                    .map(|&idx| {
-                        let key = self.packed_data[idx * arity + col];
-                        let val = if arity == 2 {
-                            self.packed_data[idx * 2 + (1 - col)]
-                        } else {
-                            idx as u32
-                        };
-                        (key, val)
-                    })
-                    .collect();
-                self.jit_recent_indices[col] =
-                    crate::eval::jit_index::JitHashIndex::build_contiguous(&pairs);
-            }
-        } else {
-            for col in 0..arity {
-                self.jit_recent_indices[col].clear_for_rebuild();
-            }
-            for &idx in &self.recent {
-                let base = idx * arity;
-                if arity == 2 {
-                    // Col-value linked-list for arity-2 derived (mirrors full index).
-                    self.jit_recent_indices[0]
-                        .insert(self.packed_data[base], self.packed_data[base + 1]);
-                    self.jit_recent_indices[1]
-                        .insert(self.packed_data[base + 1], self.packed_data[base]);
+        for &col in &self.jit_probe_cols {
+            let data = &self.packed_data;
+            let pair = |i: usize| {
+                let key = data[i * arity + col];
+                let value = if arity == 2 {
+                    data[i * 2 + (1 - col)]
                 } else {
-                    for col in 0..arity {
-                        self.jit_recent_indices[col]
-                            .insert(self.packed_data[base + col], idx as u32);
-                    }
+                    i as u32
+                };
+                (key, value)
+            };
+            if self.jit_is_edb {
+                if self.jit_full_indexed_count < self.count {
+                    let pairs: Vec<_> = (0..self.count).map(pair).collect();
+                    self.jit_indices[col] =
+                        crate::eval::jit_index::JitHashIndex::build_contiguous(&pairs);
                 }
+                // A read-only relation cannot produce a recent variant.
+                continue;
+            }
+            let full = &mut self.jit_indices[col];
+            for i in self.jit_full_indexed_count..self.count {
+                let (key, value) = pair(i);
+                full.insert(key, value);
+            }
+            let recent = &mut self.jit_recent_indices[col];
+            recent.clear_for_rebuild();
+            for &i in &self.recent {
+                let (key, value) = pair(i);
+                recent.insert(key, value);
             }
         }
+        self.jit_full_indexed_count = self.count;
     }
 
     pub fn set_delta_range(&mut self, start: usize) {
         self.delta.clear();
         for i in start..self.count {
             self.delta.push(i);
+        }
+    }
+
+    pub(crate) fn finish_input(&mut self) {
+        self.delta.clear();
+        self.recent.clear();
+        for col in &mut self.recent_col_indices {
+            col.clear();
         }
     }
 
@@ -1101,6 +1078,7 @@ impl PackedStorage {
             self.jit_indices.clear();
             self.jit_recent_indices.clear();
             self.jit_full_indexed_count = 0;
+            self.jit_probe_cols.clear();
             self.jit_index_is_edb_fmt = false;
             self.jit_native = None;
         }
@@ -1327,6 +1305,8 @@ impl Clone for PackedStorage {
             jit_recent_indices: self.jit_recent_indices.clone(),
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_full_indexed_count: self.jit_full_indexed_count,
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+            jit_probe_cols: self.jit_probe_cols.clone(),
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_is_edb: self.jit_is_edb,
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]

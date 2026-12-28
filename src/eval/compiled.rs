@@ -182,6 +182,7 @@ pub(crate) struct CHeadClause {
 /// Pre-compiled rule.
 #[derive(Debug, Clone)]
 pub(crate) struct CRule {
+    pub join: Option<crate::eval::engine::binary_join::Shape>,
     pub heads: Vec<CHeadClause>,
     pub body: Vec<CBodyItem>,
 }
@@ -205,7 +206,13 @@ pub(crate) fn compile_rule(rule: &Rule, interner: &VarInterner) -> Result<CRule,
         })
         .collect();
     let body = optimize_body(body, &heads);
-    Ok(CRule { heads, body })
+    let mut rule = CRule {
+        heads,
+        body,
+        join: None,
+    };
+    rule.join = crate::eval::engine::binary_join::Shape::detect(&rule);
+    Ok(rule)
 }
 
 fn compile_body_item(item: &BodyItem, interner: &VarInterner) -> Result<CBodyItem, EvalError> {

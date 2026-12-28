@@ -99,3 +99,41 @@ class GateTests(unittest.TestCase):
             guard.check_output({"internal": (1, 1)}, path, True, evidence)
             with self.assertRaises(SystemExit):
                 guard.check_output({"internal": (1, 1)}, path, False, evidence)
+
+    def test_noisy_core_is_rejected_before_sampling(self):
+        zero = (0,) * 8
+        quiet = performance.busy_fraction(zero, (6, 0, 4, 90, 0, 0, 0, 0))
+        self.assertEqual(quiet, 0.10)
+        performance.check_quiet({0: [quiet] * 4, 1: [0] * 4})
+        for bad in [None, {}, {1: [0]}, {0: [0] * 4, 1: [0, 0.11, 0, 0]}]:
+            with self.assertRaises(ValueError):
+                performance.check_quiet(bad)
+        for bad in [zero, (), (1, 0, 0, 0, -1, 0, 0, 1)]:
+            with self.assertRaises(ValueError):
+                performance.busy_fraction(zero, bad)
+
+    def test_unstable_distribution(self):
+        counts = list(range(1, performance.SAMPLES + 1))
+        stable = performance.distribution({"times": [n * 5 for n in counts], "iters": counts})
+        self.assertEqual(stable, {"p95_ns": 5.0, "relative_mad": 0.0})
+        report = {"affinity": [4], "timing": performance.STABLE_TIMING, "spread": {
+            f"{case}/{mode}/{size}": stable
+            for case, (size, modes) in performance.WORKLOADS.items() for mode in modes}}
+        performance.check_stability(report, copy.deepcopy(report))
+        for invalid in [dict(report, timing=performance.QUICK_TIMING),
+                        dict(report, affinity=[3]), dict(report, spread={})]:
+            with self.assertRaises(ValueError):
+                performance.check_stability(report, invalid)
+        for bad_p95 in [float("nan"), 0, -1]:
+            bad = copy.deepcopy(report)
+            bad["spread"]["plan_reuse/full/64"]["p95_ns"] = bad_p95
+            with self.assertRaises(ValueError):
+                performance.check_stability(bad, report)
+        report["spread"]["plan_reuse/full/64"] = performance.distribution({
+            "times": [n * (10 if n % 2 else 20) for n in counts], "iters": counts})
+        with self.assertRaises(ValueError):
+            performance.require_stable(report)
+        with self.assertRaises(ValueError):
+            performance.require_stable({"affinity": [4], "spread": {}})
+        with self.assertRaises(ValueError):
+            performance.require_stable({"affinity": [1, 2]})

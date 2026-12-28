@@ -114,3 +114,39 @@ fn profile_is_opt_in_and_preserves_stdout() {
     assert!(diagnostics.contains("attempts="));
     assert!(diagnostics.contains("elapsed_ns="));
 }
+
+#[test]
+fn worker_options_and_phase_timings() {
+    for arg in ["0", "33", "invalid"] {
+        assert_eq!(cli(&["--join-workers", arg], "").status.code(), Some(2));
+    }
+    let output = cli(
+        &[
+            "--join-workers",
+            "2",
+            "--no-compact-joins",
+            "--profile",
+            "examples/paths.dl",
+        ],
+        "",
+    );
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("compact_joins=0"));
+    #[cfg(all(
+        feature = "jit-asm",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let native = cli(&["--jit-stats", "--profile", "examples/paths.dl"], "");
+        assert!(native.status.success());
+        let stderr = String::from_utf8_lossy(&native.stderr);
+        for key in [
+            "emitted_buffers=2",
+            "prepare_ns=",
+            "setup_ns=",
+            "execute_ns=",
+        ] {
+            assert!(stderr.contains(key), "{stderr}");
+        }
+    }
+}

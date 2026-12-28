@@ -68,6 +68,7 @@ pub(crate) fn run(
     vars: usize,
     iterations: super::Iterations,
 ) -> Result<bool, EvalError> {
+    let prepare = stats.clock();
     let prepared = plan::validate(rules, relations).map(|()| plan::group(rules));
     let (code, groups) = {
         let mut jit = compiler.lock().unwrap_or_else(|error| error.into_inner());
@@ -77,6 +78,7 @@ pub(crate) fn run(
         });
         match result {
             Ok(((code, hit), groups)) => {
+                stats.emitted_buffers += usize::from(!hit);
                 stats.executed(hit);
                 (code, groups)
             }
@@ -86,6 +88,10 @@ pub(crate) fn run(
             }
         }
     };
+    if let Some(start) = prepare {
+        stats.timings.as_mut().unwrap().prepare += start.elapsed();
+    }
+    let setup = stats.clock();
     // Each generated head has one stable output slot in rule order.
     let pending = groups
         .iter()
@@ -108,7 +114,14 @@ pub(crate) fn run(
         iterations,
     };
     frame.iterations.check()?;
+    if let Some(start) = setup {
+        stats.timings.as_mut().unwrap().setup += start.elapsed();
+    }
+    let execute = stats.clock();
     code.run(&mut frame);
+    if let Some(start) = execute {
+        stats.timings.as_mut().unwrap().execute += start.elapsed();
+    }
     frame.iterations.check()?;
     Ok(true)
 }

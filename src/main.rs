@@ -20,6 +20,8 @@ With no file, start an interactive REPL.
   --jit                 Enable native compilation for eligible strata
   --jit-stats           Enable JIT and print execution statistics to stderr
   --profile             Print per-stratum and interpreted rule timings to stderr
+  --join-workers N      Use 1 to 32 workers for eligible interpreted joins (default 1)
+  --no-compact-joins    Use the generic interpreter for binary joins
   --timeout-ms N        Cooperative per-run time limit in milliseconds
   --max-iterations N    Limit fixpoint iterations per stratum (default 10000)
   -h, --help            Show this help";
@@ -29,6 +31,8 @@ struct Options {
     jit: bool,
     stats: bool,
     profile: bool,
+    workers: Option<usize>,
+    generic_joins: bool,
     limit: Option<usize>,
     timeout: Option<std::time::Duration>,
 }
@@ -46,6 +50,8 @@ impl Options {
             engine.set_max_iterations(limit);
         }
         engine.set_timeout(self.timeout);
+        engine.set_join_workers(self.workers.unwrap_or(1))?;
+        engine.set_compact_joins(!self.generic_joins);
         engine.set_profiling(self.profile);
         let result = engine.run();
         engine.materialize();
@@ -54,6 +60,15 @@ impl Options {
                 "profile strata={} reused_plan={}",
                 profile.strata.len(),
                 profile.reused_plan
+            );
+            let joins = engine.join_stats();
+            eprintln!(
+                "  compact_joins={} parallel_joins={} peak_workers={} sparse_indices={} capacity_fallbacks={}",
+                joins.evaluations,
+                joins.parallel_evaluations,
+                joins.peak_workers,
+                joins.sparse_indices,
+                joins.capacity_fallbacks
             );
             for layer in &profile.strata {
                 eprintln!(
@@ -101,6 +116,15 @@ impl Options {
                 stats.cache_hits,
                 stats.fallback_strata.len()
             );
+            if let Some(times) = stats.timings {
+                eprintln!(
+                    "  emitted_buffers={} prepare_ns={} setup_ns={} execute_ns={}",
+                    stats.emitted_buffers,
+                    times.prepare.as_nanos(),
+                    times.setup.as_nanos(),
+                    times.execute.as_nanos()
+                );
+            }
             for (index, reason) in stats.fallback_strata {
                 eprintln!("  stratum {index}: {reason}");
             }
@@ -141,6 +165,17 @@ fn main() {
                 }
                 "--profile" => {
                     opts.profile = true;
+                    continue;
+                }
+                "--no-compact-joins" => {
+                    opts.generic_joins = true;
+                    continue;
+                }
+                "--join-workers" => {
+                    let Some(count @ 1..=32) = args.next().and_then(|n| n.parse().ok()) else {
+                        usage_error("--join-workers requires a value from 1 to 32");
+                    };
+                    opts.workers = Some(count);
                     continue;
                 }
                 "--timeout-ms" => {

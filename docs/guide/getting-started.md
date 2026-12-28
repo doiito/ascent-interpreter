@@ -24,6 +24,8 @@ cargo run --no-default-features -- path/to/program.dl
 
 Use `--timeout-ms N` for a cooperative per-run time budget and `--max-iterations N` for a per-stratum iteration limit. Both accept nonnegative integers. A zero timeout stops before evaluation.
 
+Use `--join-workers 4 --profile` to request up to four workers for eligible interpreted binary integer joins. The default is one. The profile reports actual use. Small inputs stay serial. Use `--no-compact-joins` to test generic interpretation. Machine code still has priority if you enable the JIT. Combine `--jit-stats --profile` to inspect emitted buffers and preparation, setup and execution times.
+
 **Help**
 
 ```bash

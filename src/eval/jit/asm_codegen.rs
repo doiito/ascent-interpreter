@@ -108,9 +108,9 @@ pub struct AsmStratum {
     pub fn_ptr: StratumStage4Fn,
 }
 
-// SAFETY: Raw pointers in AsmStratum (fn_ptr, _buffer) are owned and not aliased.
-// The struct is created, used, and dropped within a single Engine::run() call,
-// and only accessed from the JIT execution thread.
+// SAFETY: The shared compiler keeps the finalized, immutable executable
+// buffer alive while an engine can call its entry point. Each invocation
+// receives its own context. No writable engine state lives in this buffer.
 unsafe impl Send for AsmStratum {}
 unsafe impl Sync for AsmStratum {}
 
@@ -2321,6 +2321,7 @@ fn emit_aggregations(
 fn emit_rule_variant(
     asm: &mut Assembler,
     rule_i: usize,
+    mutable: &[bool],
     clauses: &[CClause],
     heads: &[CHeadClause],
     rule_conds: &[CExpr],
@@ -2355,10 +2356,6 @@ fn emit_rule_variant(
     let var_locs = compute_var_locs(var_count, &outer_fresh_ids, use_recent0, is_multi_clause);
 
     let use_recent_vec: Vec<bool> = (0..clauses.len()).map(|i| recent_idx == Some(i)).collect();
-    let is_rec_vec: Vec<bool> = clauses
-        .iter()
-        .map(|c| heads.iter().any(|h| h.relation == c.relation))
-        .collect();
 
     // Precompute NativeCtx array pointer cache for native path.
     // Caches total_rels, head_rels, head_total_rels from NativeCtx into stack slots
@@ -2412,7 +2409,7 @@ fn emit_rule_variant(
         heads,
         rule_conds,
         use_recent: &use_recent_vec,
-        is_rec: &is_rec_vec,
+        is_rec: mutable,
         var_count,
         max_head_arity,
         max_depth,
@@ -2598,12 +2595,29 @@ fn codegen_stratum_asm_inner(
         // since we need the total-scan to process all existing facts on the first evaluation.
     }
 
+    // Only inputs written by this stratum can change after its full pass.
+    // Mutual recursion must consider every rule's heads.
+    let mutable: Vec<Vec<bool>> = rules
+        .iter()
+        .map(|(clauses, ..)| {
+            clauses
+                .iter()
+                .map(|clause| {
+                    rules
+                        .iter()
+                        .flat_map(|r| r.1.iter())
+                        .any(|head| head.relation == clause.relation)
+                })
+                .collect()
+        })
+        .collect();
     // Full variants
     for (rule_i, (clauses, heads, conds, nots, aggs)) in rules.iter().enumerate() {
         let icmp = intern_cmps.get(rule_i).unwrap_or(&EMPTY_INTERN_CMP);
         emit_rule_variant(
             &mut asm,
             rule_i,
+            &mutable[rule_i],
             clauses,
             heads,
             conds,
@@ -2640,10 +2654,14 @@ fn codegen_stratum_asm_inner(
 
     for (rule_i, (clauses, heads, conds, nots, aggs)) in rules.iter().enumerate() {
         let icmp = intern_cmps.get(rule_i).unwrap_or(&EMPTY_INTERN_CMP);
-        for clause_seq in 0..clauses.len() {
+        for (clause_seq, &writes) in mutable[rule_i].iter().enumerate() {
+            if !writes {
+                continue;
+            }
             emit_rule_variant(
                 &mut asm,
                 rule_i,
+                &mutable[rule_i],
                 clauses,
                 heads,
                 conds,

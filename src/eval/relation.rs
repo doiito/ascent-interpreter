@@ -741,6 +741,21 @@ impl Relation {
         }
     }
 
+    /// Consume a read-only input after a full pass without building a delta index.
+    pub(crate) fn finish_input(&mut self) {
+        match self {
+            Relation::Generic(r) => {
+                r.delta.clear();
+                r.clear_recent();
+                for col in &mut r.recent_col_indices {
+                    col.clear();
+                }
+            }
+            #[cfg(feature = "specialized")]
+            Relation::Packed(p) => p.finish_input(),
+        }
+    }
+
     pub fn clear_recent(&mut self) {
         match self {
             Relation::Generic(r) => r.clear_recent(),

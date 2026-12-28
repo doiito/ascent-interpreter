@@ -36,6 +36,8 @@ pub enum EvalError {
     IterationLimitExceeded { limit: usize },
     /// Range too large to materialize.
     RangeTooLarge { size: usize, limit: usize },
+    /// Invalid join parallelism or a failed worker.
+    JoinWorker(String),
     /// JIT compilation or execution error.
     Jit(String),
     /// IR lowering error.
@@ -78,6 +80,7 @@ impl fmt::Display for EvalError {
             Self::RangeTooLarge { size, limit } => {
                 write!(f, "range too large: {size} elements (limit: {limit})")
             }
+            Self::JoinWorker(msg) => write!(f, "join worker: {msg}"),
             Self::Jit(msg) => write!(f, "JIT error: {msg}"),
             Self::Lowering(msg) => write!(f, "lowering error: {msg}"),
             Self::Parse(msg) => write!(f, "parse error: {msg}"),

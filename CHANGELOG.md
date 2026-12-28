@@ -4,6 +4,10 @@
 
 ### Added
 
+- Bounded parallel i32 joins with stable output order, compact adjacency storage and capacity fallback.
+- JIT buffer counts and phase timings, plus separate join and cold-start benchmarks.
+- Paired release comparisons, per-sample dispersion checks and retained raw Criterion reports.
+
 - Opt-in Ascent numeric aggregates and per-engine scalar aggregate callbacks.
 - Per-run execution profiles in Rust and via `--profile`, including plan reuse and actual JIT paths.
 - Full and incremental plan reuse benchmarks and an ARM64 QEMU functional gate.
@@ -14,6 +18,9 @@
 - Native and cross-target acceptance gates, differential tests, concurrent cache stress and performance comparisons.
 
 ### Changed
+
+- Emit one x86-64 entry per stratum, prepare indices on demand and prune read-only delta variants on both architectures.
+- Skip redundant input replay in the interpreter and pack up to eight input columns on the stack.
 
 - Reuse immutable execution plans, precompute x86-64 sink dependencies and stream typed sum and mean over indexed groups.
 
@@ -59,6 +66,10 @@
 
 ### Added
 
+- Bounded parallel i32 joins with stable output order, compact adjacency storage and capacity fallback.
+- JIT buffer counts and phase timings, plus separate join and cold-start benchmarks.
+- Paired release comparisons, per-sample dispersion checks and retained raw Criterion reports.
+
 - **x86-64 ASM JIT backend** (`jit-asm` feature, default) — compiles Datalog rule bodies to native x86-64 machine code via `dynasm`. Covers arithmetic, comparisons, aggregation (count/sum/min/max), negation/anti-join, and multi-stratum programs. Cranelift removed as a dependency.
 - **Stratum-level JIT** — the entire semi-naive fixpoint loop for a stratum compiles to a single native function; per-rule `call_indirect` dispatch replaced by true inlining (Stages 1–4).
 - **`PackedStorage`** (`specialized` feature, implied by `jit-asm`) — flat `u32` buffer layout for relations whose columns are all representable as 32-bit values (`i32`, `u32`, `bool`, `String`, arbitrary interned types). Eliminates `Value` enum allocation in the JIT hot path.
@@ -81,6 +92,9 @@
 | JIT (total incl. setup) | ~110 µs | ~2.1× |
 
 ### Changed
+
+- Emit one x86-64 entry per stratum, prepare indices on demand and prune read-only delta variants on both architectures.
+- Skip redundant input replay in the interpreter and pack up to eight input columns on the stack.
 
 - Sub-crates (`ascent-syntax`, `ascent-ir`, `ascent-eval`) merged into the root crate as modules; only `ascent-interpreter` is published.
 - `Engine::relation()` now takes `&self` (was `&mut self`).

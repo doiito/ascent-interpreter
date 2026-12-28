@@ -29,19 +29,25 @@
 
 百分位采用上游的零起始下标 `floor(n * p / 100)`。输入限制为 `0 <= p < 100`，主动拒绝可能越界的上端点。通过选择算法取秩，每组额外保存线性数量的引用。整数平均数能整除时保留 I64，否则输出 F64。Ascent 的 mean 统一输出 f64。解释器 count 的中间值为 I64，Ascent 返回 usize。解释器空集 sum 不生成结果，Ascent 数值求和返回零。这些差异适用于默认 Legacy 模式。可选模式见 F05-01。
 
-## F05 与 F06 执行证据
+## F05 至 F07 执行证据
 
-详见[第二轮优化决策](runtime-design.md)。F05 专项执行 runtime 和 cli 两套测试。F06-02 需额外核验 QEMU 执行器及两份 ARM64 日志，主机 CLI 测试无法单独证明交叉运行成功。
+详见[第二轮优化决策](runtime-design.md)。F05 专项执行 runtime、optimization、cli 三套测试。F07 对照[第三轮设计](optimization.md)核对新行为和性能门禁。F06-02 需额外核验 QEMU 执行器及两份 ARM64 日志，主机 CLI 测试无法单独证明交叉运行成功。
 
 | ID | 能力 | 范围 | 测试证据 | 验收边界 |
 | --- | --- | --- | --- | --- |
 | F05-01 | 强类型聚合与显式注册 | 部分 | typed_aggregates_match_reference_and_keep_legacy_behavior | 逐项对照 count、mean 和整数 sum，宿主回调限单输入、零或一项输出 |
 | F05-02 | 层与规则统计 | 部分 | profiles_reset_and_record_real_interpreter_work | 对应 measure_rule_times 和 scc_times_summary 的诊断需求，合并 JIT 只计层 |
+| F05-03 | 并行等值连接 | 部分 | parallel_join_preserves_order_and_limits | 可分区的规则体使用 1 至 32 个线程，通用 Rust 并行宏及跨层调度未实现 |
+| F05-04 | 专用关系存储 | 部分 | sparse_keys_reverse_columns_and_retractions | 规则内临时二元 i32 邻接索引，暂不开放 BYODS 存储 ABI |
 | F05-06 | 方法与表达式过滤 | 部分 | unknown_method_is_not_an_aggregate_wildcard | 未注册方法返回错误，启用 method-registry 后支持宿主方法，任意 Rust 模式仍未覆盖 |
 | F05-07 | 未绑定聚合输入诊断 | 已验证 | missing_aggregate_column_is_rejected_before_writes | 直接列缺失时提前拒绝，外层绑定也不能代替缺失列，覆盖两种模式 |
 | F06-01 | 可复用求值计划 | 已验证 | plan_reuse_invalidates_on_program_change | 程序变更使缓存失效，增量和全量独立记录 |
 | F06-02 | ARM64 模拟执行 | 已验证 | profile_is_opt_in_and_preserves_stdout | 在 QEMU 内运行 CLI 子进程及全清单，功能范围不含原生性能 |
 | F06-03 | 共享编译器与关系生命周期 | 已验证 | repeated_mixed_aggregate_lifetimes | 64 轮独立数据、聚合回退、下游 JIT 命中及 x64 泄漏诊断 |
+| F07-01 | 单入口 JIT | 已验证 | one_buffer_per_executed_stratum | 逐次核对缓冲区数、机器码执行层数、结果和缓存命中 |
+| F07-02 | 按需索引 | 已验证 | projection_then_inner_probe_survives_retraction | 投影升为连接输入时建立必要索引，重建后输出正确 |
+| F07-03 | 性能波动门禁 | 已验证 | test_unstable_distribution | Python 门禁自测验证稳定、同核争用和拒绝路径，实际测量需单独执行 |
+| F07-04 | 差量范围 | 已验证 | recursive_join_and_repeated_input_deltas_match_generic | 同一关系多次作为输入时逐个处理差量位置，整层写集覆盖互递归 |
 
 ## F05 候选需求与升级条件
 
@@ -49,10 +55,8 @@
 
 | ID | 优先级 | 候选需求 | 必须通过的正反例 | 未来验收方法 |
 | --- | --- | --- | --- | --- |
-| F05-03 | P1 | 评估 ascent_par 和 ascent_run_par 对应的并行求值 | 不同线程数下集合相同，撤销、取消和失败无残留 | 多线程差分、压力测试与内存诊断 |
-| F05-04 | P2 | 评估 BYODS 关系存储接口及专用传递闭包索引 | 热插拔前后语义相同，不支持撤销的后端拒绝操作 | 关系契约测试、闭包差分及容量基准 |
 | F05-05 | P2 | 评估 segment-codegen 对应的大层拆分与分段缓存 | 大规则集无语义漂移，预算不足时完整回退 | 生成代码体积、冷启动与缓存隔离基准 |
 
-`ascent!` 与 `ascent_run!` 生成 Rust 类型或表达式，`struct` 泛型、任意 Rust 函数、过程宏及 WASM 绑定属于宿主集成。解析属性不保证其代码生成语义生效。当前共享编译器支持多引擎并发，单次求值仍按层执行。生产环境不应将此库作为隔离不受信程序的沙箱。
+`ascent!` 与 `ascent_run!` 生成 Rust 类型或表达式，`struct` 泛型、任意 Rust 函数、过程宏及 WASM 绑定属于宿主集成。解析属性不保证其代码生成语义生效。当前共享编译器支持多引擎并发，单次求值仍按层执行，层内部分整数连接可以按规则分区。生产环境不应将此库作为隔离不受信程序的沙箱。
 
 升级参考版本时须核实发布说明和包来源，同步 dev-dependency、锁文件、门禁版本和本表。重新运行 F04、全量、交叉、内存与性能检查，记录语义差异并复核发布决策。
