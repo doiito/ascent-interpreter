@@ -34,6 +34,14 @@ Run `target/release/ascent-interpreter --profile --join-workers 4 examples/paths
 cargo run -- -h
 ```
 
+## Guarding an evaluation
+
+```bash
+ascent-interpreter --checked-arithmetic --max-rows 9 --max-bytes 4096 examples/paths.dl
+```
+
+Three edges and six paths fit. Lowering the row limit to eight fails with a diagnostic on stderr. These optional limits apply across relations. The byte limit covers logical payloads only. Checked integer overflow stops evaluation. These options select interpreted execution. A failed REPL addition restores the last accepted source.
+
 ## REPL Commands
 
 | Command | Alias | Description |

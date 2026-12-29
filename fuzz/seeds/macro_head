@@ -1,0 +1,4 @@
+relation a(i32);
+relation b(i32);
+macro emit($x: expr) { b($x) }
+{b(x), emit!(x)} <-- a(x);

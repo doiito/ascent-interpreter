@@ -791,6 +791,7 @@ impl PackedStorage {
                     // the native JIT. All tuples are guaranteed new (native JIT deduped
                     // via total.tuple_set which tracks the same set as jit_dedup), so
                     // use unconditional insert to skip the redundant probe.
+                    // SAFETY: The suspended emitter initialized new_len complete rows. Reading them cannot move the new buffer.
                     let data = unsafe { std::slice::from_raw_parts(data_ptr, new_len * arity) };
                     // Batch flush: one extend for packed_data, one extend for delta,
                     // then a tight per-tuple loop for jit_dedup (unavoidable per-tuple
@@ -818,6 +819,7 @@ impl PackedStorage {
                 // Reset the `new` buffer in-place: zero len + tuple_set so the JIT
                 // can reuse the same allocation next iteration without alloc/free.
                 // Safety: new_buf_ptr is valid (we hold &mut self, no aliasing).
+                // SAFETY: The last slice of new is dead. The output descriptor is still owned by this native projection.
                 unsafe { (*new_buf_ptr).reset_for_new_iteration() };
                 true
             } else {
@@ -885,6 +887,7 @@ impl PackedStorage {
                     // jit_dedup was updated by insert_packed_raw_native_flush above,
                     // so it already contains all tuples including the ones in new_slice.
                     let is_sink_native = self.jit_is_sink;
+                    // SAFETY: The appended packed rows are separate from total. Advance owns both buffers between native scans.
                     unsafe {
                         native.total.extend_and_rebuild_indices(
                             new_slice,
@@ -906,6 +909,7 @@ impl PackedStorage {
                         } else {
                             (handle.cap - 1) as u64
                         };
+                        // SAFETY: The packed dedup array outlives this borrowed view. Rebind after growth and never free through total.
                         unsafe { native.total.alias_tuple_set(handle.entries, mask) };
                     }
                 }

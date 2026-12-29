@@ -880,7 +880,7 @@ fn test_custom_type_in_relation() {
     // Insert custom values directly and query them
     let ast: AscentProgram = syn::parse_str(
         r#"
-            relation point(i32, i32);
+            relation point(i32, Point);
             relation has_point(i32);
             has_point(id) <-- point(id, _);
             "#,
@@ -914,8 +914,8 @@ fn test_custom_type_equality_join() {
     // Two relations sharing custom values can join on equality
     let ast: AscentProgram = syn::parse_str(
         r#"
-            relation r(i32, i32);
-            relation s(i32, i32);
+            relation r(i32, Point);
+            relation s(Point, i32);
             relation joined(i32, i32);
             joined(a, c) <-- r(a, b), s(b, c);
             "#,
@@ -938,7 +938,7 @@ fn test_custom_type_equality_join() {
 fn test_register_type_constructor() {
     let ast: AscentProgram = syn::parse_str(
         r#"
-            relation data(i32, i32);
+            relation data(i32, Point);
             data(1, Point(10, 20));
             data(2, Point(30, 40));
             "#,
@@ -998,7 +998,7 @@ fn test_custom_type_if_let_destructure() {
     // Destructure a custom type via `if let Point(x, y) = expr`
     let ast: AscentProgram = syn::parse_str(
         r#"
-            relation data(i32, i32);
+            relation data(i32, Point);
             relation coords(i32, i32, i32);
             coords(id, x, y) <-- data(id, p), if let Point(x, y) = p;
             "#,
@@ -1033,7 +1033,7 @@ fn test_custom_type_clause_pattern_arg() {
     // Use `?Point(x, y)` in clause body (desugared to if-let by parser)
     let ast: AscentProgram = syn::parse_str(
         r#"
-            relation data(i32, i32);
+            relation data(i32, Point);
             relation coords(i32, i32, i32);
             coords(id, x, y) <-- data(id, ?Point(x, y));
             "#,
@@ -1061,7 +1061,7 @@ fn test_custom_type_destructure_with_wildcard() {
     // Destructure with wildcard: `if let Point(x, _) = p`
     let ast: AscentProgram = syn::parse_str(
         r#"
-            relation data(i32, i32);
+            relation data(i32, Point);
             relation x_only(i32, i32);
             x_only(id, x) <-- data(id, p), if let Point(x, _) = p;
             "#,
@@ -1115,7 +1115,7 @@ fn test_custom_type_construct_and_destructure() {
     let ast: AscentProgram = syn::parse_str(
         r#"
             relation input(i32, i32, i32);
-            relation wrapped(i32, i32);
+            relation wrapped(i32, Point);
             relation unwrapped(i32, i32, i32);
             input(1, 10, 20);
             input(2, 30, 40);
@@ -1161,7 +1161,7 @@ mod serde_tests {
         let ast: AscentProgram = syn::parse_str(
             r#"
                 relation input(i32, i32, i32);
-                relation wrapped(i32, i32);
+                relation wrapped(i32, Point);
                 relation unwrapped(i32, i32, i32);
                 input(1, 10, 20);
                 input(2, 30, 40);

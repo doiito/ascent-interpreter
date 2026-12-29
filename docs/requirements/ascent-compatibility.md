@@ -29,7 +29,7 @@
 
 百分位采用上游的零起始下标 `floor(n * p / 100)`。输入限制为 `0 <= p < 100`，主动拒绝可能越界的上端点。通过选择算法取秩，每组额外保存线性数量的引用。整数平均数能整除时保留 I64，否则输出 F64。Ascent 的 mean 统一输出 f64。解释器 count 的中间值为 I64，Ascent 返回 usize。解释器空集 sum 不生成结果，Ascent 数值求和返回零。这些差异适用于默认 Legacy 模式。可选模式见 F05-01。
 
-## F05 至 F11 执行证据
+## F05 至 F12 执行证据
 
 详见[第二轮优化决策](runtime-design.md)。F05 专项执行 runtime、optimization、cli 三套测试。F07 对照[第三轮设计](optimization.md)核对新行为和性能门禁。F08 复核增量依赖、递归连接和测量环境。F06-02 需额外核验 QEMU 执行器及两份 ARM64 日志，主机 CLI 测试无法单独证明交叉运行成功。
 
@@ -67,6 +67,15 @@
 | F10-04 | 只读整数视图 | 已验证 | packed_views_preserve_signed_membership_and_retractions | 区分全量与最近行，含负值与成员表更新 |
 | F10-05 | 执行分派 | 已验证 | parallel_fallback_after_jit_declines_matches_native_output | 原生层数、实际并行及匹配行逐项核对 |
 | F11-01 | 独立测试工程 | 已验证 | test_fuzz_lock_tracks_interpreter | 另以锁定的离线 Cargo 检查两个测试入口 |
+| F12-01 | 体宏诊断 | 已验证 | body_macros_fail_lowering_including_nested_disjunctions | 语法树保留宏，运行时拒绝展开 |
+| F12-02 | 头宏诊断 | 已验证 | head_macros_reject_the_entire_rule_and_included_sources | 包含引用源码和混合头 |
+| F12-03 | 输入列契约 | 已验证 | invalid_columns_never_reach_storage | Engine 写入与解释器规则头，独立 Relation 是无模式低层接口 |
+| F12-04 | unsafe 依据 | 已验证 | test_documented_unsafe_policy | 另需两个目标的 Clippy，注释不能替代人工审计 |
+| F12-05 | 模块拆分 | 已验证 | test_source_size_boundary | 另以全量测试和实际 JIT 接管检查代码移动 |
+| F12-06 | 双许可归档 | 已验证 | test_archives_ship_both_license_texts | 核对两包中的原文 |
+| F12-07 | 当前验收数量 | 已验证 | test_readme_counts_follow_inventory | 各配置输出由 check_output 另行核对 |
+| F12-08 | 显式溢出检查 | 已验证 | checked_arithmetic_fails_in_compiled_and_nested_expressions | 默认保留回绕，检查模式走解释器 |
+| F12-09 | 引擎总量 | 已验证 | row_limit_is_global_and_releases_retractions | 逻辑数据预算，不含索引及进程其他内存 |
 
 ## F05 候选需求与升级条件
 

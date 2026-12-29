@@ -311,7 +311,7 @@ proptest! {
         let prog = parse_program(&program_text);
         let first_arity = arities[0];
         for rule in &prog.rules {
-            let head = rule.head_clauses.first().unwrap().clause();
+            let head = rule.head_clauses.first().unwrap().clause().expect("generated relation head");
             prop_assert_eq!(
                 head.args.len(),
                 first_arity,
@@ -337,7 +337,7 @@ proptest! {
         let prog = parse_program(&program_text);
         let head_name = REL_NAMES[num_rels - 1];
         for rule in &prog.rules {
-            let head = rule.head_clauses.first().unwrap().clause();
+            let head = rule.head_clauses.first().unwrap().clause().expect("generated relation head");
             prop_assert_eq!(head.rel.to_string(), head_name);
         }
         for rule in &prog.rules {

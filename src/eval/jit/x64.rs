@@ -56,9 +56,8 @@ pub(crate) enum Entry {
     Native(packed_helpers::StratumStage4Fn),
 }
 
-// Safety: JitCompiler is only accessed from one thread at a time (guarded by Mutex).
+// SAFETY: The mutex transfers exclusive ownership. Cached code is immutable. Pooled pointers are rebound before use.
 unsafe impl Send for JitCompiler {}
-unsafe impl Sync for JitCompiler {}
 
 impl JitCompiler {
     /// Create a new JIT compiler.

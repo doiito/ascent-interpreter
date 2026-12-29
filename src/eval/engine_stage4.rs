@@ -43,6 +43,7 @@ impl Engine {
                                 {
                                     let raw: *const dyn crate::eval::value::InternTable =
                                         std::sync::Arc::as_ptr(table);
+                                    // SAFETY: The matching trampoline reconstructs these words in this binary while the intern table Arc lives.
                                     let (data, vtable) = unsafe {
                                         std::mem::transmute::<
                                             *const dyn crate::eval::value::InternTable,
@@ -218,6 +219,7 @@ impl Engine {
                                 if let Some(native) = ps.jit_native.as_mut() {
                                     // Safety: native.new is a fully initialized JitRelData
                                     // built by build_native_projection (valid buffers).
+                                    // SAFETY: new is an initialized, owned output buffer. No entry has borrowed its data yet.
                                     unsafe { native.new.pre_size(count_hint as usize) };
                                 }
                                 // Pre-size recent indices: recent typically holds 1–2
@@ -250,9 +252,11 @@ impl Engine {
                 type NativeFn = unsafe extern "C" fn(
                     *mut crate::eval::jit::packed_helpers::StratumStage4NativeCtx,
                 );
+                // SAFETY: Only a Native entry reaches this branch. Both aliases use the emitted System V pointer ABI.
                 let native_fn_typed: NativeFn = unsafe { std::mem::transmute(native_fn) };
                 native_runtime.ctx.iterations =
                     crate::eval::jit::Iterations::new(self.max_iterations, true, self.timer);
+                // SAFETY: The compiler retains the executable mapping. This engine exclusively owns the boxed native frame.
                 unsafe { native_fn_typed(&raw mut *native_runtime.ctx) };
                 native_runtime.ctx.iterations.check()?;
             }
@@ -470,6 +474,7 @@ impl Engine {
                         });
                     } else {
                         let col = clause.bound_cols[0];
+                        // SAFETY: The engine holds this packed input stable during context construction.
                         let ps = unsafe { &*rel_ptr };
                         let idx = if use_recent_flag != 0 {
                             ps.jit_recent_indices.get(col)
@@ -500,6 +505,7 @@ impl Engine {
             // Build dedup handle pointers (one per head relation).
             let dedup_handles: Box<[*mut crate::eval::jit_index::JitDedupHandle]> = head_rels_box
                 .iter()
+                // SAFETY: Each pointer names live packed storage. Taking a raw field address creates no mutable reference.
                 .map(|&ps| unsafe { &raw mut (*ps).jit_dedup.handle })
                 .collect();
             let head_dedup_handles_ptr = dedup_handles.as_ptr();
@@ -666,6 +672,7 @@ impl Engine {
                 .iter_mut()
                 .zip(rt._per_rule_head_rels[rule_i].iter())
             {
+                // SAFETY: The current run owns this head. Refresh its raw handle address without borrowing the field.
                 *slot = unsafe { &raw mut (*head_ps).jit_dedup.handle };
             }
             // ctx.head_dedup_handles already points into dedup_box (Box didn't move). ✓
@@ -676,13 +683,16 @@ impl Engine {
         //    so stale handle entries would be dereferenced → must be refreshed here.
         let total = rt.stage4_ctx.total_handles as usize;
         for i in 0..total {
+            // SAFETY: i indexes the retained boxed spec array populated for this invocation.
             let spec = unsafe { &*rt.stage4_ctx.lookup_specs.add(i) };
+            // SAFETY: The rebound spec points into this engine's relation map, which stays fixed during execution.
             let ps = unsafe { &*spec.rel };
             let idx_opt = if spec.use_recent != 0 {
                 ps.jit_recent_indices.get(spec.col as usize)
             } else {
                 ps.jit_indices.get(spec.col as usize)
             };
+            // SAFETY: The parallel handle array has an exclusive cell for each spec before the next probe.
             let handle = unsafe { &mut *rt.stage4_ctx.handles_buf.add(i) };
             *handle = match idx_opt {
                 Some(idx) => JitLookupHandle::from_index(idx),
@@ -786,6 +796,7 @@ impl Engine {
                                     use std::hash::Hasher;
                                     let mut h = rustc_hash::FxHasher::default();
                                     let words = &ps.packed_data;
+                                    // SAFETY: A u32 slice has four initialized bytes per word and u8 has no stronger alignment requirement.
                                     let bytes = unsafe {
                                         std::slice::from_raw_parts(
                                             words.as_ptr() as *const u8,
@@ -802,8 +813,10 @@ impl Engine {
                                         |(cached_count, cached_hash, cached_rel)| {
                                             if *cached_count == count && *cached_hash == data_hash
                                                 && cached_rel.arity as usize == arity
+                                                // SAFETY: The compiler lock retains the immutable cached allocation. Count and arity were checked above.
                                                 && unsafe { std::slice::from_raw_parts(cached_rel.data, count * arity) } == ps.packed_data {
 
+                                                // SAFETY: The locked projection has matching arity and initialized rows. Cloning copies all owned buffers.
                                                 Some(unsafe {
                                                     crate::eval::jit::storage::clone_jit_rel_data_with_indices(
                                                         cached_rel, arity, true,
@@ -822,6 +835,7 @@ impl Engine {
                                     // Cache miss: build normally, then populate cache.
                                     let native = ps.build_projection(needs_indices);
                                     {
+                                        // SAFETY: The freshly built total is live and its arity matches this packed source. The clone owns its storage.
                                         let total_clone = unsafe {
                                             crate::eval::jit::storage::clone_jit_rel_data_with_indices(
                                                 &native.total, arity, true,

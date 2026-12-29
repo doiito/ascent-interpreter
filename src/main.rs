@@ -22,6 +22,9 @@ With no file, start an interactive REPL.
   --profile             Print per-stratum and interpreted rule timings to stderr
   --join-workers N      Use 1 to 32 workers for eligible interpreted joins (default 1)
   --no-compact-joins    Use the generic interpreter for binary joins
+  --checked-arithmetic  Return an error on integer overflow (default wraps)
+  --max-rows N          Limit total live relation rows
+  --max-bytes N         Limit logical tuple payload bytes across all relations
   --timeout-ms N        Cooperative per-run time limit in milliseconds
   --max-iterations N    Limit fixpoint iterations per stratum (default 10000)
   -h, --help            Show this help";
@@ -33,6 +36,9 @@ struct Options {
     profile: bool,
     workers: Option<usize>,
     generic_joins: bool,
+    checked_arithmetic: bool,
+    max_rows: Option<usize>,
+    max_bytes: Option<usize>,
     limit: Option<usize>,
     timeout: Option<std::time::Duration>,
 }
@@ -49,7 +55,9 @@ impl Options {
         if let Some(limit) = self.limit {
             engine.set_max_iterations(limit);
         }
+        engine.set_relation_limits(self.max_rows, self.max_bytes)?;
         engine.set_timeout(self.timeout);
+        engine.set_checked_arithmetic(self.checked_arithmetic);
         engine.set_join_workers(self.workers.unwrap_or(1))?;
         engine.set_compact_joins(!self.generic_joins);
         engine.set_profiling(self.profile);
@@ -189,6 +197,10 @@ fn main() {
                     opts.workers = Some(count);
                     continue;
                 }
+                "--checked-arithmetic" => {
+                    opts.checked_arithmetic = true;
+                    continue;
+                }
                 "--timeout-ms" => {
                     let Some(ms) = args.next().and_then(|n| n.parse().ok()) else {
                         usage_error("--timeout-ms requires a nonnegative integer");
@@ -196,11 +208,15 @@ fn main() {
                     opts.timeout = Some(std::time::Duration::from_millis(ms));
                     continue;
                 }
-                "--max-iterations" => {
+                "--max-rows" | "--max-bytes" | "--max-iterations" => {
                     let Some(limit) = args.next().and_then(|n| n.parse().ok()) else {
-                        usage_error("--max-iterations requires a nonnegative integer");
+                        usage_error(&format!("{arg} requires a nonnegative integer"));
                     };
-                    opts.limit = Some(limit);
+                    match arg.as_str() {
+                        "--max-rows" => opts.max_rows = Some(limit),
+                        "--max-bytes" => opts.max_bytes = Some(limit),
+                        _ => opts.limit = Some(limit),
+                    }
                     continue;
                 }
                 flag if flag.starts_with('-') => usage_error(&format!("unknown option {flag}")),
@@ -473,10 +489,7 @@ fn repl(opts: &Options) {
         match try_parse_program(&candidate) {
             Ok(program) => {
                 let run_result = match engine.as_mut() {
-                    Some(eng) => {
-                        eng.update_program(program);
-                        opts.run(eng)
-                    }
+                    Some(eng) => eng.update_program(program).and_then(|()| opts.run(eng)),
                     None => {
                         let mut eng = Engine::new(program);
                         let r = opts.run(&mut eng);
@@ -486,6 +499,20 @@ fn repl(opts: &Options) {
                 };
                 if let Err(e) = run_result {
                     eprintln!("evaluation error: {e}");
+                    // A failed run may have committed earlier rules. Rebuild
+                    // only the accepted source before serving another query.
+                    engine = if source.is_empty() {
+                        None
+                    } else {
+                        match eval_source(&source, opts) {
+                            Ok(restored) => Some(restored),
+                            Err(err) => {
+                                eprintln!("cannot restore previous program: {err}");
+                                None
+                            }
+                        }
+                    };
+                    continue;
                 }
                 source = candidate;
                 show_changes(engine.as_mut().unwrap(), &mut prev_counts);

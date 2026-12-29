@@ -1,0 +1,4 @@
+relation a(i32);
+relation b(i32);
+macro input($x: ident) { a($x) }
+b(x) <-- input!(x);

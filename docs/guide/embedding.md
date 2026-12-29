@@ -363,8 +363,10 @@ if let Err(e) = engine.enable_jit() {
 
 ### Insert errors
 
-`insert()` returns `Result<bool, EvalError>`. It returns `Ok(false)` if the tuple was a duplicate (already present). It returns `Err` in two cases:
+`insert()` returns `Result<bool, EvalError>`. It returns `Ok(false)` if the tuple was a duplicate (already present). Handle the following errors before retrying a write.
 
+- A column mismatch returns `ColumnTypeMismatch` with a zero-based column index. Match the declared integer width and register custom types before writing.
+- Configured budgets can reject the next distinct row or an opaque payload.
 - **Arity mismatch**: the tuple length does not match the relation's declared arity.
 - **Unknown relation**: the relation name was not declared in the program.
 
@@ -379,6 +381,19 @@ assert!(matches!(result, Err(EvalError::UnknownRelation(_))));
 let result = engine.insert("edge", vec![Value::I32(1), Value::I32(2), Value::I32(3)]);
 assert!(matches!(result, Err(EvalError::ArityMismatch { .. })));
 ```
+
+### Arithmetic, schemas and relation limits
+
+```rust
+engine.set_checked_arithmetic(true);
+engine.set_relation_limits(Some(100_000), Some(64 * 1024 * 1024))?;
+engine.update_program(new_program)?;
+engine.run()?;
+```
+
+Existing relations retain their schema. Handle `SchemaChange` by creating a fresh engine. Checked evaluation catches integer addition, subtraction, multiplication, signed minimum negation and absolute value, signed minimum division and remainder by -1, implicit integer narrowing and legacy summation overflow. Explicit casts keep their existing meaning. Both checked arithmetic and budgets bypass native entries, even on cache hits.
+
+The two optional limits cover committed rows and distinct pending output across relations. Logical bytes include tuple headers, value slots, nested values and each occurrence of a string. Use row limits alone for opaque host objects. Allocator overhead, indices, intern tables and host callbacks require separate process controls. The engine rejects limits below current use. A failing rule loses its pending batch. Rebuild from input to discard any earlier writes. With a budget, `relation_mut` returns `None` and compact joins are disabled. Calling `set_relation_limits(None, None)?` restores normal routing. Standalone `Relation` instances bypass engine checks.
 
 ### Iteration limit
 

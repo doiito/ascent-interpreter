@@ -52,6 +52,7 @@ fn alloc_u32_zeroed(count: usize) -> *mut u32 {
         return ptr::NonNull::dangling().as_ptr();
     }
     let layout = Layout::array::<u32>(count).expect("layout overflow");
+    // SAFETY: A positive count and Layout::array give nonzero size and u32 alignment.
     let ptr = unsafe { alloc_zeroed(layout) } as *mut u32;
     assert!(!ptr.is_null(), "allocation failed");
     ptr
@@ -63,6 +64,7 @@ fn alloc_u64_zeroed(count: usize) -> *mut u64 {
         return ptr::NonNull::dangling().as_ptr();
     }
     let layout = Layout::array::<u64>(count).expect("layout overflow");
+    // SAFETY: A positive count and Layout::array give nonzero size and u64 alignment.
     let ptr = unsafe { alloc_zeroed(layout) } as *mut u64;
     assert!(!ptr.is_null(), "allocation failed");
     ptr
@@ -75,6 +77,7 @@ unsafe fn free_u32_slice(ptr: *mut u32, count: usize) {
         return;
     }
     let layout = Layout::array::<u32>(count).expect("layout overflow");
+    // SAFETY: The caller transfers the sole allocation with its original u32 count.
     unsafe { dealloc(ptr as *mut u8, layout) };
 }
 
@@ -85,6 +88,7 @@ unsafe fn free_u64_slice(ptr: *mut u64, count: usize) {
         return;
     }
     let layout = Layout::array::<u64>(count).expect("layout overflow");
+    // SAFETY: The caller transfers the sole allocation with its original u64 count.
     unsafe { dealloc(ptr as *mut u8, layout) };
 }
 
@@ -125,8 +129,9 @@ pub struct JitColIndex {
     pub len: u32,
 }
 
-// Safety: JitColIndex is only used from a single JIT-callback thread.
+// SAFETY: The index owns three heap buffers. Moving the descriptor preserves their addresses.
 unsafe impl Send for JitColIndex {}
+// SAFETY: Published keys, ranges and values are read-only until exclusive destruction.
 unsafe impl Sync for JitColIndex {}
 
 impl JitColIndex {
@@ -195,6 +200,7 @@ impl JitColIndex {
         let keys_ptr = alloc_u32_zeroed(cap);
         // Fill with EMPTY_KEY.
         for i in 0..cap {
+            // SAFETY: i is below cap and this builder uniquely owns all cap key slots.
             unsafe { *keys_ptr.add(i) = EMPTY_KEY };
         }
 
@@ -203,6 +209,7 @@ impl JitColIndex {
 
         // ── write vals array ─────────────────────────────────────────────
         for (idx, &(_, val)) in pairs.iter().enumerate() {
+            // SAFETY: pairs has n_vals entries and the new values array has at least that many words.
             unsafe { *vals_ptr.add(idx) = val };
         }
 
@@ -210,8 +217,10 @@ impl JitColIndex {
         for &(key, start, count) in &groups {
             let mut slot = (col_hash(key) & mask) as usize;
             loop {
+                // SAFETY: Masking the initial and wrapped probes keeps slot below cap.
                 let existing = unsafe { *keys_ptr.add(slot) };
                 if existing == EMPTY_KEY {
+                    // SAFETY: Both arrays have cap slots and are private until the index is returned.
                     unsafe {
                         *keys_ptr.add(slot) = key;
                         *ranges_ptr.add(slot) = (start as u64) | ((count as u64) << 32);
@@ -247,8 +256,10 @@ impl JitColIndex {
         let cap = self.cap();
         let mut total = 0usize;
         for i in 0..cap {
+            // SAFETY: Non-null keys has mask + 1 initialized entries, and i is below that bound.
             let k = unsafe { *self.keys.add(i) };
             if k != EMPTY_KEY {
+                // SAFETY: The parallel u64 ranges array has the same capacity as keys.
                 let r = unsafe { *self.ranges.add(i) };
                 let count = (r >> 32) as u32;
                 total += count as usize;
@@ -270,6 +281,7 @@ impl JitColIndex {
         let keys = alloc_u32_zeroed(cap);
         let ranges = alloc_u64_zeroed(cap);
         let vals = alloc_u32_zeroed(n_vals.max(1));
+        // SAFETY: The source owns cap keys/ranges and one value per input row. Each destination is fresh.
         unsafe {
             ptr::copy_nonoverlapping(self.keys, keys, cap);
             ptr::copy_nonoverlapping(self.ranges, ranges, cap);
@@ -292,6 +304,7 @@ impl Drop for JitColIndex {
         }
         let cap = self.cap();
         let n_vals = self.vals_len();
+        // SAFETY: Drop owns all three allocations. Nonempty ranges cover exactly the original values.
         unsafe {
             free_u32_slice(self.keys, cap);
             free_u64_slice(self.ranges, cap);
@@ -324,8 +337,9 @@ pub struct JitTupleSet {
     pub len: u64,
 }
 
-// Safety: only used from the JIT-callback thread.
+// SAFETY: Moving a slot descriptor preserves the heap address. Borrowed slots move with their owner.
 unsafe impl Send for JitTupleSet {}
+// SAFETY: Shared access can only probe live slots. Writes require exclusive table access.
 unsafe impl Sync for JitTupleSet {}
 
 impl JitTupleSet {
@@ -356,9 +370,11 @@ impl JitTupleSet {
             let h = tuple_hash(tuple);
             let mut slot = (h as u64 & mask) as usize;
             loop {
+                // SAFETY: The masked slot is below cap, each initialized slot has stride words.
                 let tag = unsafe { *slots_ptr.add(slot * stride) };
                 if tag == EMPTY_TAG {
                     // Write into empty slot.
+                    // SAFETY: The builder owns this empty slot including the tag and arity payload words.
                     unsafe {
                         *slots_ptr.add(slot * stride) = h;
                         for (j, &v) in tuple.iter().enumerate() {
@@ -372,6 +388,7 @@ impl JitTupleSet {
                 let existing_matches = {
                     let mut m = true;
                     for (j, &tv) in tuple.iter().enumerate() {
+                        // SAFETY: j indexes the current row, so 1 + j is below stride within the masked slot.
                         if unsafe { *slots_ptr.add(slot * stride + 1 + j) } != tv {
                             m = false;
                             break;
@@ -406,6 +423,7 @@ impl JitTupleSet {
         let h = tuple_hash(tuple);
         let mut slot = (h as u64 & self.mask) as usize;
         loop {
+            // SAFETY: The caller supplies the table's arity and live slots. The mask bounds each probe.
             let tag = unsafe { *self.slots.add(slot * stride) };
             if tag == EMPTY_TAG {
                 return false;
@@ -413,6 +431,7 @@ impl JitTupleSet {
             if tag == h {
                 let mut matches = true;
                 for (j, &tv) in tuple.iter().enumerate() {
+                    // SAFETY: The occupied slot has arity initialized fields after its tag and j is in range.
                     if unsafe { *self.slots.add(slot * stride + 1 + j) } != tv {
                         matches = false;
                         break;
@@ -447,8 +466,10 @@ unsafe fn jit_tuple_set_insert_unchecked(slots: *mut u32, mask: u64, tuple: &[u3
     let h = tuple_hash(tuple);
     let mut slot = (h as u64 & mask) as usize;
     loop {
+        // SAFETY: The caller supplies (mask + 1) full slots, with slot reduced by that mask.
         let tag = unsafe { *slots.add(slot * stride) };
         if tag == EMPTY_TAG {
+            // SAFETY: This empty slot is exclusively writable and has room for the tag plus the tuple.
             unsafe {
                 *slots.add(slot * stride) = h;
                 for (j, &v) in tuple.iter().enumerate() {
@@ -458,6 +479,7 @@ unsafe fn jit_tuple_set_insert_unchecked(slots: *mut u32, mask: u64, tuple: &[u3
             return;
         }
         // Dedup: skip if already present (shouldn't happen for fresh inserts, but be safe).
+        // SAFETY: The probe mask bounds slot and the payload index is strictly below arity.
         let matches = (0..arity).all(|j| unsafe { *slots.add(slot * stride + 1 + j) == tuple[j] });
         if matches {
             return;
@@ -510,8 +532,9 @@ pub struct JitRelData {
     _ts_slots_words: usize,
 }
 
-// Safety: only used from the JIT-callback thread.
+// SAFETY: Owned allocations stay fixed on move. An aliased slot array remains tied to its packed owner.
 unsafe impl Send for JitRelData {}
+// SAFETY: Safe shared operations only read. Growth, advance and alias changes need exclusive access.
 unsafe impl Sync for JitRelData {}
 
 impl JitRelData {
@@ -563,6 +586,7 @@ impl JitRelData {
         let data_cap = n_tuples.max(1); // capacity in tuples
         let data_ptr = alloc_u32_zeroed(data_cap * arity.max(1));
         if !data.is_empty() {
+            // SAFETY: Only complete rows are copied into an independent allocation sized for data_cap rows.
             unsafe { ptr::copy_nonoverlapping(data.as_ptr(), data_ptr, data_words) };
         }
 
@@ -585,11 +609,13 @@ impl JitRelData {
         let col_indices_ptr: *mut *mut JitColIndex = if arity > 0 {
             // Allocate as bytes via a u8 layout for exact sizing.
             let layout = Layout::array::<*mut JitColIndex>(arity).expect("layout overflow");
+            // SAFETY: Positive arity gives a nonzero layout aligned for an array of index pointers.
             let raw = unsafe { alloc_zeroed(layout) } as *mut *mut JitColIndex;
             assert!(!raw.is_null(), "allocation failed");
             if build_indices {
                 for col in 0..arity {
                     let idx = JitColIndex::build(data, arity, col);
+                    // SAFETY: col is below arity. The new array takes ownership of this Box until rebuild or drop.
                     unsafe { *raw.add(col) = Box::into_raw(idx) };
                 }
             }
@@ -658,6 +684,7 @@ impl JitRelData {
                 new_cap *= 2;
             }
             let old_layout = Layout::array::<u32>(old_cap * arity_max1).expect("layout");
+            // SAFETY: The initialized data buffer is uniquely held, with its original layout and a larger new size.
             let new_ptr = unsafe {
                 realloc(
                     self.data as *mut u8,
@@ -684,6 +711,7 @@ impl JitRelData {
                 // Free old allocation.
                 if !self.tuple_set.slots.is_null() && current_cap > 0 {
                     let old_layout = Layout::array::<u32>(current_cap * stride).expect("layout");
+                    // SAFETY: This is an owned slot table. The current mask tracks its capacity even after JIT growth.
                     unsafe { dealloc(self.tuple_set.slots as *mut u8, old_layout) };
                 }
                 // Alloc new zeroed allocation.
@@ -720,6 +748,7 @@ impl JitRelData {
             && self.tuple_set.mask > 0
             && self._ts_slots_words != usize::MAX
         {
+            // SAFETY: The ownership sentinel excludes borrowed slots. The recorded count matches this buffer.
             unsafe { free_u32_slice(self.tuple_set.slots, self._ts_slots_words) };
         }
         self.tuple_set.slots = entries;
@@ -763,6 +792,7 @@ impl JitRelData {
             }
             let old_layout =
                 Layout::array::<u32>((self.cap as usize) * arity_max1).expect("layout overflow");
+            // SAFETY: Exclusive append uses the original row width and capacity to grow the data allocation.
             let new_ptr = unsafe {
                 realloc(
                     self.data as *mut u8,
@@ -775,6 +805,7 @@ impl JitRelData {
                 "extend_and_rebuild_indices: realloc failed"
             );
             // Zero-initialize newly added region.
+            // SAFETY: After growth the interval from old_len to new_cap is writable and outside the live prefix.
             unsafe {
                 std::ptr::write_bytes(
                     new_ptr.add(old_len * arity_max1),
@@ -787,6 +818,7 @@ impl JitRelData {
         }
 
         // Append new tuples.
+        // SAFETY: The caller supplies disjoint whole rows. Capacity now covers old_len + n_new rows.
         unsafe {
             ptr::copy_nonoverlapping(
                 new_tuples.as_ptr(),
@@ -817,7 +849,9 @@ impl JitRelData {
                 let mask = self.tuple_set.mask;
                 for i in old_len..new_len {
                     let tuple =
+                        // SAFETY: Each new row is inside the initialized prefix, distinct from the tuple set being updated.
                         unsafe { std::slice::from_raw_parts(self.data.add(i * arity), arity) };
+                    // SAFETY: The load check reserved enough empty slots for all appended rows of this width.
                     unsafe { jit_tuple_set_insert_unchecked(slots, mask, tuple) };
                 }
                 self.tuple_set.len = new_len as u64;
@@ -826,6 +860,7 @@ impl JitRelData {
                 let needed_cap = next_pow2_min16((new_len * 10 / 7) + 1);
                 let needed_words = needed_cap * stride;
                 if !self.tuple_set.slots.is_null() && self._ts_slots_words > 0 {
+                    // SAFETY: Only the owned allocation is released before installing its replacement.
                     unsafe { free_u32_slice(self.tuple_set.slots, self._ts_slots_words) };
                 }
                 let new_slots = alloc_u32_zeroed(needed_words);
@@ -837,7 +872,9 @@ impl JitRelData {
                 // Reinsert all new_len tuples into the fresh set.
                 for i in 0..new_len {
                     let tuple =
+                        // SAFETY: All new_len rows were initialized above and i is below that length.
                         unsafe { std::slice::from_raw_parts(self.data.add(i * arity), arity) };
+                    // SAFETY: The fresh table has capacity for every row and is disjoint from the data slice.
                     unsafe { jit_tuple_set_insert_unchecked(new_slots, mask, tuple) };
                 }
                 self.tuple_set.len = new_len as u64;
@@ -849,16 +886,20 @@ impl JitRelData {
         }
 
         // Rebuild all column indices from the full extended data.
+        // SAFETY: The entire appended prefix is initialized and remains fixed while column indices change.
         let full_slice = unsafe { std::slice::from_raw_parts(self.data, new_len * arity) };
         let col_indices_ptr = self.col_indices;
         for col in 0..arity {
             // Drop old index.
+            // SAFETY: The column pointer array has arity entries. col is in bounds.
             let old_ptr = unsafe { *col_indices_ptr.add(col) };
             if !old_ptr.is_null() {
+                // SAFETY: The old non-null pointer came from Box::into_raw and no scan survives this rebuild.
                 drop(unsafe { Box::from_raw(old_ptr) });
             }
             // Build and store new index.
             let new_idx = JitColIndex::build(full_slice, arity, col);
+            // SAFETY: This in-bounds cell receives sole ownership of the replacement index.
             unsafe { *col_indices_ptr.add(col) = Box::into_raw(new_idx) };
         }
     }
@@ -870,6 +911,7 @@ impl Drop for JitRelData {
 
         // Free data array.
         if !self.data.is_null() {
+            // SAFETY: The data allocation is owned and was last sized to cap rows with at least one word each.
             unsafe { free_u32_slice(self.data, (self.cap as usize) * arity.max(1)) };
             self.data = ptr::null_mut();
         }
@@ -877,14 +919,17 @@ impl Drop for JitRelData {
         // Free column indices (and the pointer array itself).
         if !self.col_indices.is_null() {
             for col in 0..arity {
+                // SAFETY: A non-null column array has exactly arity initialized pointer slots.
                 let idx_ptr = unsafe { *self.col_indices.add(col) };
                 if !idx_ptr.is_null() {
                     // Reconstruct Box so JitColIndex::drop runs.
+                    // SAFETY: Each non-null cell owns one distinct Box transferred by the builder.
                     drop(unsafe { Box::from_raw(idx_ptr) });
                 }
             }
             // Free the pointer array.
             let layout = Layout::array::<*mut JitColIndex>(arity).expect("layout overflow");
+            // SAFETY: All column boxes have been reclaimed. The pointer array retains its allocation layout.
             unsafe { dealloc(self.col_indices as *mut u8, layout) };
             self.col_indices = ptr::null_mut();
         }
@@ -897,6 +942,7 @@ impl Drop for JitRelData {
         {
             let stride = arity + 1;
             let cap = (self.tuple_set.mask + 1) as usize;
+            // SAFETY: Borrowed slots were excluded. The current mask and fixed stride recover the final layout.
             unsafe { free_u32_slice(self.tuple_set.slots, cap * stride) };
             self.tuple_set.slots = ptr::null_mut();
         }
@@ -924,11 +970,6 @@ pub struct JitNativeRelData {
     /// `false` for lean Cranelift projections (which only read `data` and `len`).
     pub build_indices: bool,
 }
-
-// Safety: JitRelData contains raw pointers and is !Send by default, but all
-// three views are only ever accessed from the single JIT-evaluation thread.
-unsafe impl Send for JitNativeRelData {}
-unsafe impl Sync for JitNativeRelData {}
 
 impl std::fmt::Debug for JitNativeRelData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -960,6 +1001,7 @@ pub(crate) unsafe fn clone_jit_rel_data_with_indices(
     let data_cap = (src.cap as usize).max(1);
     let data_ptr = alloc_u32_zeroed(data_cap * arity_max1);
     if n > 0 && !src.data.is_null() {
+        // SAFETY: The initialized source has n rows and the separate destination holds at least n rows.
         unsafe { ptr::copy_nonoverlapping(src.data, data_ptr, n * arity_max1) };
     }
 
@@ -975,6 +1017,7 @@ pub(crate) unsafe fn clone_jit_rel_data_with_indices(
         let cap = (src.tuple_set.mask + 1) as usize;
         let words = cap * stride;
         let slots = alloc_u32_zeroed(words);
+        // SAFETY: Only owned source slots are cloned. The mask and row width determine both buffer lengths.
         unsafe { ptr::copy_nonoverlapping(src.tuple_set.slots, slots, words) };
         (slots, src.tuple_set.mask, src.tuple_set.len, words)
     } else {
@@ -984,14 +1027,18 @@ pub(crate) unsafe fn clone_jit_rel_data_with_indices(
     // ── col_indices ──────────────────────────────────────────────────────────
     let col_indices_ptr: *mut *mut JitColIndex = if arity > 0 && !src.col_indices.is_null() {
         let layout = Layout::array::<*mut JitColIndex>(arity).expect("layout overflow");
+        // SAFETY: The positive column count yields a nonzero, pointer-aligned array layout.
         let raw = unsafe { alloc_zeroed(layout) } as *mut *mut JitColIndex;
         assert!(!raw.is_null(), "allocation failed");
         for col in 0..arity {
+            // SAFETY: The caller guarantees the source arity and col is below that bound.
             let src_idx_ptr = unsafe { *src.col_indices.add(col) };
             if !src_idx_ptr.is_null() {
+                // SAFETY: Each non-null index is boxed and stays immutable for the source borrow.
                 let src_idx = unsafe { &*src_idx_ptr };
                 // n_vals = n_tuples (one value per tuple in the vals array).
                 let cloned = src_idx.clone_from_raw(n);
+                // SAFETY: col is in the new array. It becomes the only owner of this independently cloned index.
                 unsafe { *raw.add(col) = Box::into_raw(cloned) };
             }
         }
@@ -1031,11 +1078,13 @@ impl JitNativeRelData {
         let build_indices = !self.total.col_indices.is_null();
 
         // Clone total: copy data buffer + tuple_set + col_indices (no sort needed).
+        // SAFETY: total is an initialized projection and the supplied width is its own arity.
         let total_clone = unsafe { clone_jit_rel_data_with_indices(&self.total, arity, true) };
 
         // Clone recent: copy data buffer only (no tuple_set, no col_indices).
         // `recent` is only iterated, never probed as a membership set.
         let recent_clone = if self.recent.len > 0 {
+            // SAFETY: recent has matching width and remains live. Its membership table is deliberately omitted.
             unsafe { clone_jit_rel_data_with_indices(&self.recent, arity, false) }
         } else {
             JitRelData::build_from_packed_no_tupleset(&[], arity, false)
@@ -1070,6 +1119,7 @@ impl JitNativeRelData {
 /// yet — this function does not touch `len`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jit_rel_data_grow(rel: *mut JitRelData) {
+    // SAFETY: The native caller yields its aligned, exclusive output descriptor during growth.
     let rel = unsafe { &mut *rel };
     let arity = rel.arity as usize;
     let old_cap = rel.cap as usize;
@@ -1084,10 +1134,12 @@ pub unsafe extern "C" fn jit_rel_data_grow(rel: *mut JitRelData) {
     let new_layout = Layout::array::<u32>(new_words).expect("layout overflow");
 
     let new_ptr =
+        // SAFETY: The descriptor owns old_cap rows of this width. The enlarged layout has identical alignment.
         unsafe { realloc(rel.data as *mut u8, old_layout, new_layout.size()) as *mut u32 };
     assert!(!new_ptr.is_null(), "jit_rel_data_grow: allocation failed");
 
     // Zero-initialise the newly added region so stale bytes are not visible.
+    // SAFETY: Only the newly allocated tail is zeroed, after checking realloc succeeded.
     unsafe {
         std::ptr::write_bytes(new_ptr.add(old_words), 0, new_words - old_words);
     }
@@ -1105,6 +1157,7 @@ pub unsafe extern "C" fn jit_rel_data_grow(rel: *mut JitRelData) {
 /// that was used when the slot buffer was originally allocated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jit_tuple_set_grow(ts: *mut JitTupleSet, arity: u32) {
+    // SAFETY: The native writer suspends probes and lends this aligned table exclusively during rehash.
     let ts = unsafe { &mut *ts };
     let arity = arity as usize;
     let stride = arity + 1; // words per slot: [hash_tag, col0…colN]
@@ -1120,6 +1173,7 @@ pub unsafe extern "C" fn jit_tuple_set_grow(ts: *mut JitTupleSet, arity: u32) {
     // Rehash all occupied entries from the old table into the new one.
     let old_slots = ts.slots;
     for i in 0..old_cap {
+        // SAFETY: i is below the old capacity and stride is the original slot width.
         let tag = unsafe { *old_slots.add(i * stride) };
         if tag == EMPTY_TAG {
             continue;
@@ -1127,9 +1181,11 @@ pub unsafe extern "C" fn jit_tuple_set_grow(ts: *mut JitTupleSet, arity: u32) {
         // Linear-probe insert into new table using the stored hash tag.
         let mut slot = (tag as u64 & new_mask) as usize;
         loop {
+            // SAFETY: Each probe is reduced by the new mask before reading a zero-initialized tag.
             let existing_tag = unsafe { *new_ptr.add(slot * stride) };
             if existing_tag == EMPTY_TAG {
                 // Copy the entire slot (tag + arity fields).
+                // SAFETY: The two arrays are disjoint and both masked slots contain stride words.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         old_slots.add(i * stride),
@@ -1145,6 +1201,7 @@ pub unsafe extern "C" fn jit_tuple_set_grow(ts: *mut JitTupleSet, arity: u32) {
 
     // Free the old slot allocation.
     let old_words = old_cap * stride;
+    // SAFETY: Rehash is complete and the old owner releases exactly old_cap times stride words.
     unsafe { free_u32_slice(old_slots, old_words) };
 
     // Update the JitTupleSet in place (len is unchanged).

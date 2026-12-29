@@ -14,6 +14,8 @@ pub enum EvalError {
         left: String,
         right: Option<String>,
     },
+    /// An integer operation exceeded its type in checked mode.
+    IntegerOverflow(&'static str),
     /// Division or remainder by zero.
     DivisionByZero,
     /// Expression form not supported by the evaluator.
@@ -26,10 +28,26 @@ pub enum EvalError {
         expected: usize,
         got: usize,
     },
+    /// An update tried to reinterpret retained relation storage.
+    SchemaChange(String),
+    /// A declared column rejected an input value. Column indices start at zero.
+    ColumnTypeMismatch {
+        relation: String,
+        column: usize,
+        expected: String,
+        got: String,
+    },
     /// Aggregator name not recognized.
     UnknownAggregator(String),
     /// Invalid parameters for a built-in aggregator.
     InvalidAggregator(String),
+    /// A relation would exceed the total row or logical payload budget.
+    RelationLimit {
+        resource: &'static str,
+        limit: usize,
+    },
+    /// A host value has no measurable payload under the byte limit.
+    OpaquePayload,
     /// Cooperative elapsed-time limit reached at a rule or iteration boundary.
     Timeout { limit: std::time::Duration },
     /// Fixpoint iteration limit exceeded.
@@ -60,6 +78,7 @@ impl fmt::Display for EvalError {
                 left,
                 right: None,
             } => write!(f, "type mismatch in {op}: {left}"),
+            Self::IntegerOverflow(op) => write!(f, "integer overflow in {op}"),
             Self::DivisionByZero => write!(f, "division by zero"),
             Self::UnsupportedExpression(desc) => write!(f, "unsupported expression: {desc}"),
             Self::UnknownRelation(name) => write!(f, "unknown relation: {name}"),
@@ -71,8 +90,25 @@ impl fmt::Display for EvalError {
                 f,
                 "arity mismatch for {relation}: expected {expected}, got {got}"
             ),
+            Self::SchemaChange(name) => write!(f, "incompatible schema change for {name}"),
+            Self::ColumnTypeMismatch {
+                relation,
+                column,
+                expected,
+                got,
+            } => write!(
+                f,
+                "type mismatch for {relation} column {}: expected {expected}, got {got}",
+                column + 1
+            ),
             Self::UnknownAggregator(name) => write!(f, "unknown aggregator: {name}"),
             Self::InvalidAggregator(reason) => write!(f, "invalid aggregator: {reason}"),
+            Self::RelationLimit { resource, limit } => {
+                write!(f, "relation budget exceeded ({limit} {resource})")
+            }
+            Self::OpaquePayload => {
+                write!(f, "cannot measure opaque values with a relation byte limit")
+            }
             Self::Timeout { limit } => write!(f, "evaluation timeout ({limit:?})"),
             Self::IterationLimitExceeded { limit } => {
                 write!(f, "fixpoint iteration limit exceeded ({limit})")

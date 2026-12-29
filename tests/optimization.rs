@@ -333,7 +333,8 @@ fn sparse_schedule_reuses_dependencies_and_revisits_shared_writers() {
             syn::parse_str("relation a(i32); relation fresh(i32); fresh(x) <-- a(x);").unwrap(),
         )
         .unwrap(),
-    );
+    )
+    .unwrap();
     e.insert("a", vec![Value::I32(9)]).unwrap();
     e.run_incremental(&["a"], &[]).unwrap();
     assert!(!e.execution_profile().unwrap().reused_dependencies);

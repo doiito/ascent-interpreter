@@ -133,10 +133,10 @@ impl Engine {
                     .column_types
                     .get(&agg.relation)
                     .ok_or_else(|| EvalError::UnknownRelation(agg.relation.clone()))?;
-                if schema.len() != agg.args.len() {
+                if schema.names.len() != agg.args.len() {
                     return Err(EvalError::ArityMismatch {
                         relation: agg.relation.clone(),
-                        expected: schema.len(),
+                        expected: schema.names.len(),
                         got: agg.args.len(),
                     });
                 }
@@ -166,7 +166,7 @@ impl Engine {
                     .iter()
                     .position(|a| matches!(a, CAggArg::Var(id) if *id == agg.bound_vars[0]))
                     .ok_or_else(invalid)?;
-                let ty = schema[col].as_deref().ok_or_else(invalid)?;
+                let ty = schema.names[col].as_deref().ok_or_else(invalid)?;
                 if custom.is_some_and(|sig| sig.input != ty)
                     || (name == "sum" && integer_zero(ty).is_none())
                     || (name == "mean"
@@ -323,6 +323,19 @@ impl Engine {
                     ))),
                     None => Ok(vec![]),
                 }
+            }
+            "sum" if self.type_registry.checked_arithmetic && !values.is_empty() => {
+                let mut acc = values[0].clone();
+                for value in &values[1..] {
+                    acc = crate::eval::compiled::eval_binary_op(
+                        crate::eval::compiled::CBinOp::Add,
+                        &acc,
+                        value,
+                        true,
+                    )?
+                    .ok_or_else(|| EvalError::InvalidAggregator("sum type mismatch".into()))?;
+                }
+                Ok(one(acc))
             }
             _ => Ok(apply_compiled(
                 agg,

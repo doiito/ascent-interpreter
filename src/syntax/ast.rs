@@ -427,10 +427,11 @@ pub enum HeadItemNode {
 }
 
 impl HeadItemNode {
-    pub fn clause(&self) -> &HeadClauseNode {
+    /// Return the clause, or `None` for an unexpanded invocation.
+    pub fn clause(&self) -> Option<&HeadClauseNode> {
         match self {
-            HeadItemNode::HeadClause(cl) => cl,
-            HeadItemNode::MacroInvocation(_) => panic!("unexpected macro invocation"),
+            HeadItemNode::HeadClause(cl) => Some(cl),
+            HeadItemNode::MacroInvocation(_) => None,
         }
     }
 }

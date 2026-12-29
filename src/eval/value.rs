@@ -688,6 +688,9 @@ impl Value {
     impl_numeric_wrapping_binop!(add, wrapping_add, +);
     impl_numeric_wrapping_binop!(sub, wrapping_sub, -);
     impl_numeric_wrapping_binop!(mul, wrapping_mul, *);
+    impl_checked_binop!(checked_add, checked_add, +);
+    impl_checked_binop!(checked_sub, checked_sub, -);
+    impl_checked_binop!(checked_mul, checked_mul, *);
     impl_checked_binop!(div, checked_div, /);
     impl_checked_binop!(rem, checked_rem, %);
 
@@ -696,6 +699,18 @@ impl Value {
     impl_integer_binop!(bitxor, ^);
     impl_checked_shift!(shl, checked_shl);
     impl_checked_shift!(shr, checked_shr);
+
+    pub(crate) fn signed_min(&self) -> bool {
+        matches!(
+            self,
+            Self::I8(i8::MIN)
+                | Self::I16(i16::MIN)
+                | Self::I32(i32::MIN)
+                | Self::I64(i64::MIN)
+                | Self::I128(i128::MIN)
+                | Self::Isize(isize::MIN)
+        )
+    }
 
     pub fn neg(&self) -> Option<Value> {
         match self {

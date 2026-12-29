@@ -3,6 +3,7 @@
 //! Evaluates the subset of Rust expressions that appear in Ascent programs:
 //! literals, variables, binary/unary ops, ranges, tuples, method calls.
 
+use crate::eval::compiled::{CBinOp, eval_binary_op};
 use syn::Expr;
 
 use crate::eval::engine::{Bindings, TypeRegistry, VarInterner};
@@ -222,11 +223,46 @@ fn eval_binary(
     let right = try_val!(eval_expr_inner(&bin.right, bindings, registry, interner));
 
     Ok(match bin.op {
-        syn::BinOp::Add(_) => left.add(&right),
-        syn::BinOp::Sub(_) => left.sub(&right),
-        syn::BinOp::Mul(_) => left.mul(&right),
-        syn::BinOp::Div(_) => left.div(&right),
-        syn::BinOp::Rem(_) => left.rem(&right),
+        syn::BinOp::Add(_) => {
+            return eval_binary_op(
+                CBinOp::Add,
+                &left,
+                &right,
+                registry.is_some_and(|r| r.checked_arithmetic),
+            );
+        }
+        syn::BinOp::Sub(_) => {
+            return eval_binary_op(
+                CBinOp::Sub,
+                &left,
+                &right,
+                registry.is_some_and(|r| r.checked_arithmetic),
+            );
+        }
+        syn::BinOp::Mul(_) => {
+            return eval_binary_op(
+                CBinOp::Mul,
+                &left,
+                &right,
+                registry.is_some_and(|r| r.checked_arithmetic),
+            );
+        }
+        syn::BinOp::Div(_) => {
+            return eval_binary_op(
+                CBinOp::Div,
+                &left,
+                &right,
+                registry.is_some_and(|r| r.checked_arithmetic),
+            );
+        }
+        syn::BinOp::Rem(_) => {
+            return eval_binary_op(
+                CBinOp::Rem,
+                &left,
+                &right,
+                registry.is_some_and(|r| r.checked_arithmetic),
+            );
+        }
         syn::BinOp::Eq(_) => Some(Value::Bool(left == right)),
         syn::BinOp::Ne(_) => Some(Value::Bool(left != right)),
         syn::BinOp::Lt(_) => left.try_cmp(&right).map(|o| Value::Bool(o.is_lt())),
@@ -251,6 +287,9 @@ fn eval_unary(
 ) -> Result<Option<Value>, EvalError> {
     let val = try_val!(eval_expr_inner(&unary.expr, bindings, registry, interner));
     Ok(match unary.op {
+        syn::UnOp::Neg(_) if registry.is_some_and(|r| r.checked_arithmetic) && val.signed_min() => {
+            return Err(EvalError::IntegerOverflow("negation"));
+        }
         syn::UnOp::Neg(_) => val.neg(),
         syn::UnOp::Not(_) => val.not(),
         syn::UnOp::Deref(_) => Some(val), // In Datalog context, deref is identity
@@ -353,6 +392,9 @@ fn eval_method_call(
 ) -> Result<Option<Value>, EvalError> {
     let receiver = try_val!(eval_expr_inner(&mc.receiver, bindings, registry, interner));
     let method = mc.method.to_string();
+    if registry.is_some_and(|r| r.checked_arithmetic) && method == "abs" && receiver.signed_min() {
+        return Err(EvalError::IntegerOverflow("abs"));
+    }
     let mut args = Vec::with_capacity(mc.args.len());
     for a in &mc.args {
         args.push(try_val!(eval_expr_inner(a, bindings, registry, interner)));
@@ -377,6 +419,9 @@ fn eval_method_call(
 ) -> Result<Option<Value>, EvalError> {
     let receiver = try_val!(eval_expr_inner(&mc.receiver, bindings, registry, interner));
     let method = mc.method.to_string();
+    if registry.is_some_and(|r| r.checked_arithmetic) && method == "abs" && receiver.signed_min() {
+        return Err(EvalError::IntegerOverflow("abs"));
+    }
 
     match method.as_str() {
         "clone" => Ok(Some(receiver)),
@@ -459,6 +504,12 @@ const MAX_RANGE_SIZE: i64 = 1_000_000;
 
 /// Expand a range Value into individual values.
 pub fn expand_range(range: &Value) -> Option<Vec<Value>> {
+    range_values(range).map(Iterator::collect)
+}
+
+/// Stream generators so a small relation budget can stop a large range
+/// without materializing it first, including ranges ending at i64::MAX.
+pub(crate) fn range_values(range: &Value) -> Option<impl Iterator<Item = Value> + '_> {
     match range {
         Value::Range {
             start,
@@ -467,19 +518,15 @@ pub fn expand_range(range: &Value) -> Option<Vec<Value>> {
         } => {
             let s = start.as_i64()?;
             let e = end.as_i64()?;
-            let size = (e as i128) - (s as i128) + if *inclusive { 1 } else { 0 };
-            if size < 0 || size > MAX_RANGE_SIZE as i128 {
+            let size = i128::from(e) - i128::from(s) + i128::from(*inclusive);
+            if !(0..=i128::from(MAX_RANGE_SIZE)).contains(&size) {
                 return None;
             }
-            let values: Vec<Value> = if *inclusive {
-                (s..=e).map(|v| coerce_i64(v, start)).collect()
-            } else {
-                (s..e).map(|v| coerce_i64(v, start)).collect()
-            };
-            Some(values)
+            Some(itertools::Either::Left(
+                (0..size as i64).map(move |i| coerce_i64(s + i, start)),
+            ))
         }
-        // Array/tuple literals expand to their elements
-        Value::Tuple(elements) => Some(elements.as_ref().clone()),
+        Value::Tuple(values) => Some(itertools::Either::Right(values.iter().cloned())),
         _ => None,
     }
 }

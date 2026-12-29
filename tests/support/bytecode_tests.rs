@@ -26,7 +26,10 @@ fn test_simple_addition() {
     );
     let bc = try_compile_to_bytecode(&expr).unwrap();
     let bindings = make_bindings(&interner, &[("x", Value::I32(10))]);
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::I32(11)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::I32(11))
+    );
 }
 
 #[test]
@@ -51,7 +54,10 @@ fn test_nested_arithmetic() {
     let bc = try_compile_to_bytecode(&expr).unwrap();
     let bindings = make_bindings(&interner, &[("x", Value::I32(5)), ("y", Value::I32(10))]);
     // (5 + 1) * (10 - 2) = 6 * 8 = 48
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::I32(48)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::I32(48))
+    );
 }
 
 #[test]
@@ -69,15 +75,24 @@ fn test_short_circuit_and() {
 
     // Both true
     let bindings = make_bindings(&interner, &[("x", Value::I32(5)), ("y", Value::I32(3))]);
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::Bool(true)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::Bool(true))
+    );
 
     // Left false (short-circuit)
     let bindings = make_bindings(&interner, &[("x", Value::I32(-1)), ("y", Value::I32(3))]);
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::Bool(false)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::Bool(false))
+    );
 
     // Right false
     let bindings = make_bindings(&interner, &[("x", Value::I32(5)), ("y", Value::I32(-1))]);
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::Bool(false)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::Bool(false))
+    );
 }
 
 #[test]
@@ -95,15 +110,24 @@ fn test_short_circuit_or() {
 
     // Left true (short-circuit)
     let bindings = make_bindings(&interner, &[("x", Value::I32(5)), ("y", Value::I32(-1))]);
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::Bool(true)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::Bool(true))
+    );
 
     // Right true
     let bindings = make_bindings(&interner, &[("x", Value::I32(-1)), ("y", Value::I32(3))]);
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::Bool(true)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::Bool(true))
+    );
 
     // Both false
     let bindings = make_bindings(&interner, &[("x", Value::I32(-1)), ("y", Value::I32(-1))]);
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::Bool(false)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::Bool(false))
+    );
 }
 
 #[test]
@@ -121,7 +145,10 @@ fn test_unary_neg() {
     );
     let bc = try_compile_to_bytecode(&expr).unwrap();
     let bindings = make_bindings(&interner, &[("x", Value::I32(5))]);
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::I32(-6)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::I32(-6))
+    );
 }
 
 #[test]
@@ -167,11 +194,17 @@ fn test_chained_and() {
     let bc = try_compile_to_bytecode(&expr).unwrap();
 
     let bindings = make_bindings(&interner, &[("x", Value::I32(5)), ("y", Value::I32(3))]);
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::Bool(true)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::Bool(true))
+    );
 
     // x out of range
     let bindings = make_bindings(&interner, &[("x", Value::I32(15)), ("y", Value::I32(3))]);
-    assert_eq!(eval_bytecode(&bc, &bindings), Some(Value::Bool(false)));
+    assert_eq!(
+        eval_bytecode(&bc, &bindings, false).unwrap(),
+        Some(Value::Bool(false))
+    );
 }
 
 #[test]

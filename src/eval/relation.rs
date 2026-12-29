@@ -653,6 +653,27 @@ impl Relation {
         }
     }
 
+    pub(crate) fn has_lattice_key(&self) -> bool {
+        matches!(self, Self::Generic(r) if r.is_lattice && r.arity>0)
+    }
+
+    // The caller supplies a schema-validated tuple. Normal sets only need an
+    // equality witness. Lattices need the actual previous value for this key.
+    pub(crate) fn existing_row<'a>(&'a self, row: &'a [Value]) -> Option<&'a [Value]> {
+        if let Self::Generic(r) = self
+            && r.is_lattice
+            && r.arity > 0
+        {
+            let key = &row[..r.arity - 1];
+            let index = r
+                .key_index
+                .find(hash_tuple(key), |&i| &r.tuple_slice(i)[..key.len()] == key)?;
+            Some(r.tuple_slice(*index))
+        } else {
+            self.contains(row).then_some(row)
+        }
+    }
+
     pub fn contains(&self, tuple: &[Value]) -> bool {
         match self {
             Relation::Generic(r) => r.contains(tuple),

@@ -67,6 +67,7 @@ def matrix_evidence(targets, matrix=None):
     expected.update({"F09-01", "F09-02", "F09-03", "F09-04", "F09-05", "F09-06"})
     expected.update({"F10-01", "F10-02", "F10-03", "F10-04", "F10-05"})
     expected.add("F11-01")
+    expected.update(f"F12-{n:02}" for n in range(1, 10))
     backlog = {"F05-05"}
     require(requirements.keys() == expected, "incomplete requirements coverage")
     tracked = {key for key in expected if not key.startswith(("F01-", "F02-", "F03-"))}
@@ -95,7 +96,30 @@ def matrix_evidence(targets, matrix=None):
             "missing native timeout coverage")
     evidence.update({("optimization", "cleared_recent_indices_are_empty"),
                      ("optimization", "native_rebuild_precedes_static_side_reuse")})
+    evidence.update(("review", name) for name in (
+        "tagged_and_nested_inputs_respect_the_schema", "updates_cannot_reinterpret_retained_data",
+        "checked_mode_never_runs_a_cached_wrapping_entry", "checked_conditions_aggregates_and_short_circuit",
+        "bounded_generators_and_multiple_heads_discard_partial_results", "byte_limit_charges_nested_values_and_lattice_replacements",
+        "bounded_incremental_evaluation_refunds_rebuilt_relations", "budgets_precede_native_and_parallel_writes"))
+    evidence.update(("cli", name) for name in ("review_errors_do_not_print_partial_program_results",
+                                             "repl_restores_last_accepted_program_after_limit_error"))
     return evidence
+
+
+def check_readme_inventory(targets, readme):
+    counts = [sum(values[i] for values in targets.values()) for i in (0, 1)]
+    counts.append(sum(targets[s][0] for s in ASAN_SUITES))
+    recorded = re.findall(r"(\d+) full-feature, (\d+) interpreter-only and (\d+) ASan integration tests", readme)
+    require(recorded == [tuple(map(str, counts))], f"README test inventory must match the gates: {counts}")
+
+
+def check_unsafe_policy(source):
+    require("#![deny(unsafe_code)]" in source, "missing crate unsafe policy")
+    require("#![deny(clippy::undocumented_unsafe_blocks)]" in source, "missing unsafe documentation gate")
+
+
+def check_source_size(path, text):
+    require(len(text.splitlines()) < 3000, f"{path} exceeds the size limit")
 
 
 def check_sources(targets):
@@ -105,7 +129,7 @@ def check_sources(targets):
     for root in ("src", "tests", "benches", "fuzz/fuzz_targets"):
         for path in Path(root).rglob("*.rs"):
             text = path.read_text()
-            require(len(text.splitlines()) < 3000, f"{path} exceeds the size limit")
+            check_source_size(path, text)
             if root == "tests":
                 require(not re.search(r"#\s*\[\s*ignore\b", text), f"ignored test in {path}")
             else:
@@ -113,7 +137,8 @@ def check_sources(targets):
                         f"move tests in {path} to tests/")
             if re.search(r"allow\s*\([^)]*\bunsafe_code\b", text):
                 require(str(path) in exceptions, f"unreviewed unsafe exception in {path}")
-    require("#![deny(unsafe_code)]" in Path("src/lib.rs").read_text(), "missing crate unsafe policy")
+    check_unsafe_policy(Path("src/lib.rs").read_text())
+    check_readme_inventory(targets, Path("README.md").read_text())
     require("#![forbid(unsafe_code)]" in Path("src/eval/jit/plan.rs").read_text(), "unsafe planner")
     cargo = tomllib.loads(Path("Cargo.toml").read_text())
     rust = tomllib.loads(Path("rust-toolchain.toml").read_text())
@@ -164,8 +189,10 @@ FEATURE_SUITES = {
     "F07": {"cli", "optimization", "jit", "production", "incremental"},
     "F08": {"cli", "optimization", "runtime", "production", "incremental", "internal"},
     "F10": {"cli", "optimization", "incremental", "production"},
+    "F12": {"review", "cli", "fuzz_pipeline", "unit_ast", "unit_desugar", "unit_ir",
+            "engine", "internal", "runtime", "incremental", "optimization", "jit", "production"},
 }
-ASAN_SUITES = {"internal", "jit", "production", "ascent_v081", "runtime", "optimization"}
+ASAN_SUITES = {"review", "internal", "jit", "production", "ascent_v081", "runtime", "optimization"}
 
 
 if __name__ == "__main__":

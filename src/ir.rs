@@ -475,10 +475,44 @@ pub struct Aggregation {
 
 // ─── from_ast implementations ───────────────────────────────────────
 
+fn unsupported_macro(invocation: &syn::ExprMacro, position: &str) -> String {
+    format!(
+        "unsupported macro invocation `{}!` in rule {position}",
+        invocation.mac.path.to_token_stream()
+    )
+}
+
+// Check before expanding disjunctions so a rejected rule cannot lose its
+// invocation or duplicate it across the Cartesian product of alternatives.
+fn check_body_macros(item: &BodyItemNode) -> Result<(), String> {
+    match item {
+        BodyItemNode::MacroInvocation(m) => Err(unsupported_macro(m, "body")),
+        BodyItemNode::Disjunction(d) => {
+            d.disjuncts.iter().flatten().try_for_each(check_body_macros)
+        }
+        _ => Ok(()),
+    }
+}
+
 impl Program {
-    /// Lower an AST program to IR.
+    /// Lower an AST program to IR. Rule macros are parser-only syntax.
+    /// Reject the entire program if a definition or invocation is present.
     pub fn from_ast(ast: AscentProgram) -> Result<Self, String> {
-        // First desugar
+        for rule in &ast.rules {
+            for head in &rule.head_clauses {
+                if let HeadItemNode::MacroInvocation(m) = head {
+                    return Err(unsupported_macro(m, "head"));
+                }
+            }
+            rule.body_items.iter().try_for_each(check_body_macros)?;
+        }
+        if let Some(definition) = ast.macros.first() {
+            return Err(format!(
+                "unsupported macro definition `{}`",
+                definition.name
+            ));
+        }
+
         let ast = desugar_program(ast);
 
         // Collect relations
@@ -512,11 +546,11 @@ impl Rule {
         let heads = rule
             .head_clauses
             .into_iter()
-            .filter_map(|h| match h {
-                HeadItemNode::HeadClause(hc) => Some(HeadClause::from_ast(hc)),
-                HeadItemNode::MacroInvocation(_) => None, // Should be expanded by desugar
+            .map(|h| match h {
+                HeadItemNode::HeadClause(hc) => Ok(HeadClause::from_ast(hc)),
+                HeadItemNode::MacroInvocation(m) => Err(unsupported_macro(&m, "head")),
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
         let body = rule
             .body_items
@@ -559,9 +593,7 @@ impl BodyItem {
             BodyItemNode::Disjunction(_) => {
                 Err("disjunction should be desugared to multiple rules".to_string())
             }
-            BodyItemNode::MacroInvocation(_) => {
-                Err("macro invocations should be expanded".to_string())
-            }
+            BodyItemNode::MacroInvocation(m) => Err(unsupported_macro(&m, "body")),
         }
     }
 }

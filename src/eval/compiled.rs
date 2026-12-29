@@ -939,6 +939,7 @@ pub(crate) fn eval_cexpr(
     registry: Option<&TypeRegistry>,
     interner: &VarInterner,
 ) -> Result<Option<Value>, EvalError> {
+    let checked = registry.is_some_and(|r| r.checked_arithmetic);
     match expr {
         CExpr::Literal(val) => Ok(Some(val.clone())),
         CExpr::Var(var_id) | CExpr::DerefVar(var_id) => Ok(bindings.get(var_id).cloned()),
@@ -950,19 +951,19 @@ pub(crate) fn eval_cexpr(
             let Some(r) = bindings.get(b) else {
                 return Ok(None);
             };
-            Ok(eval_binary_op(*op, l, r))
+            eval_binary_op(*op, l, r, checked)
         }
         CExpr::VarBinLit(op, a, v) => {
             let Some(l) = bindings.get(a) else {
                 return Ok(None);
             };
-            Ok(eval_binary_op(*op, l, v))
+            eval_binary_op(*op, l, v, checked)
         }
         CExpr::LitBinVar(op, v, b) => {
             let Some(r) = bindings.get(b) else {
                 return Ok(None);
             };
-            Ok(eval_binary_op(*op, v, r))
+            eval_binary_op(*op, v, r, checked)
         }
         CExpr::Binary(op, left, right) => {
             // Short-circuit for logical operators
@@ -996,11 +997,14 @@ pub(crate) fn eval_cexpr(
             }
             let l = try_val!(eval_cexpr(left, bindings, registry, interner));
             let r = try_val!(eval_cexpr(right, bindings, registry, interner));
-            Ok(eval_binary_op(*op, &l, &r))
+            eval_binary_op(*op, &l, &r, checked)
         }
         CExpr::Unary(op, inner) => {
             let v = try_val!(eval_cexpr(inner, bindings, registry, interner));
             Ok(match op {
+                CUnOp::Neg if checked && v.signed_min() => {
+                    return Err(EvalError::IntegerOverflow("negation"));
+                }
                 CUnOp::Neg => v.neg(),
                 CUnOp::Not => v.not(),
                 CUnOp::Deref => Some(v), // identity in Datalog context
@@ -1041,6 +1045,9 @@ pub(crate) fn eval_cexpr(
             let Some(arg_vals) = eval_cexpr_list(args, bindings, registry, interner)? else {
                 return Ok(None);
             };
+            if checked && method == "abs" && recv.signed_min() {
+                return Err(EvalError::IntegerOverflow("abs"));
+            }
             eval_method_call_compiled(&recv, method, &arg_vals, registry)
         }
         CExpr::Cast(inner, target) => {
@@ -1050,7 +1057,7 @@ pub(crate) fn eval_cexpr(
         CExpr::Array(exprs) => {
             Ok(eval_cexpr_list(exprs, bindings, registry, interner)?.map(Value::tuple))
         }
-        CExpr::Bytecode(bc) => Ok(eval_bytecode(bc, bindings)),
+        CExpr::Bytecode(bc) => eval_bytecode(bc, bindings, checked),
         CExpr::Dynamic(expr) => match registry {
             Some(reg) => eval_expr_with_registry(expr, bindings, reg, interner),
             None => eval_expr(expr, bindings, interner),
@@ -1137,7 +1144,61 @@ fn eval_index_access(base: &Value, idx: usize) -> Option<Value> {
     }
 }
 
-pub(crate) fn eval_binary_op(op: CBinOp, left: &Value, right: &Value) -> Option<Value> {
+pub(crate) fn eval_binary_op(
+    op: CBinOp,
+    left: &Value,
+    right: &Value,
+    checked: bool,
+) -> Result<Option<Value>, EvalError> {
+    if checked && std::mem::discriminant(left) == std::mem::discriminant(right) {
+        let result = match op {
+            CBinOp::Add => Some(("+", left.checked_add(right))),
+            CBinOp::Sub => Some(("-", left.checked_sub(right))),
+            CBinOp::Mul => Some(("*", left.checked_mul(right))),
+            CBinOp::Div | CBinOp::Rem
+                if left.signed_min()
+                    && matches!(
+                        right,
+                        Value::I8(-1)
+                            | Value::I16(-1)
+                            | Value::I32(-1)
+                            | Value::I64(-1)
+                            | Value::I128(-1)
+                            | Value::Isize(-1)
+                    ) =>
+            {
+                return Err(EvalError::IntegerOverflow("division or remainder"));
+            }
+            _ => None,
+        };
+        if let Some((name, result)) = result {
+            if result.is_none()
+                && matches!(
+                    left,
+                    Value::I8(_)
+                        | Value::I16(_)
+                        | Value::I32(_)
+                        | Value::I64(_)
+                        | Value::I128(_)
+                        | Value::Isize(_)
+                        | Value::U8(_)
+                        | Value::U16(_)
+                        | Value::U32(_)
+                        | Value::U64(_)
+                        | Value::U128(_)
+                        | Value::Usize(_)
+                )
+            {
+                return Err(EvalError::IntegerOverflow(name));
+            }
+            return Ok(result);
+        }
+    }
+    Ok(eval_wrapping_op(op, left, right))
+}
+
+#[inline]
+fn eval_wrapping_op(op: CBinOp, left: &Value, right: &Value) -> Option<Value> {
     // Fast path for i32 operands (the most common case in Datalog programs).
     // Avoids double dispatch through Value method + 14-way type match.
     if let (&Value::I32(l), &Value::I32(r)) = (left, right) {

@@ -19,6 +19,7 @@ impl Code {
         // The caller keeps all scan data and bindings alive until the function returns.
         let entry: unsafe extern "C" fn(&mut Frame<'_>) =
             unsafe { std::mem::transmute(self.buffer.ptr(dynasmrt::AssemblyOffset(0))) };
+        // SAFETY: The exclusive frame and aligned scratch slots stay live through the synchronous AAPCS64 call.
         unsafe { entry(frame) };
     }
 }

@@ -1,0 +1,1 @@
+relation a(i32); relation b(i32); a(2147483647); b(x+1) <-- a(x);

@@ -86,10 +86,9 @@ pub struct JitHashIndex {
     pub is_contiguous: bool,
 }
 
-// SAFETY: JitHashIndex contains raw pointers that are owned (not aliased) and only
-// accessed from the JIT execution thread. The struct is created, used, and dropped
-// within a single Engine::run() call.
+// SAFETY: The raw fields point into owned Vec buffers. A move preserves the backing allocations.
 unsafe impl Send for JitHashIndex {}
+// SAFETY: Shared index methods only read. Reallocation and handle refresh require exclusive access.
 unsafe impl Sync for JitHashIndex {}
 
 impl std::fmt::Debug for JitHashIndex {
@@ -502,9 +501,9 @@ pub struct JitLookupHandle {
     pub _pad: u32,
 }
 
-// SAFETY: JitLookupHandle contains raw pointers that are owned (not aliased) and only
-// accessed from the JIT execution thread within a single Engine::run() call.
+// SAFETY: This view transfers addresses only. Its owner must keep the indexed arrays live for any raw access.
 unsafe impl Send for JitLookupHandle {}
+// SAFETY: Shared handles expose no safe mutation. Probes borrow the owning index until completion.
 unsafe impl Sync for JitLookupHandle {}
 
 const _: () = {
@@ -599,9 +598,9 @@ pub struct JitDedupHandle {
     pub _pad: u32,
 }
 
-// SAFETY: JitDedupHandle contains raw pointers that are owned (not aliased) and only
-// accessed from the JIT execution thread within a single Engine::run() call.
+// SAFETY: The handle never frees its backing table and transferring the address does not dereference it.
 unsafe impl Send for JitDedupHandle {}
+// SAFETY: Safe shared access cannot write through entries. Native writes require exclusive table ownership.
 unsafe impl Sync for JitDedupHandle {}
 
 const _: () = {
@@ -627,11 +626,6 @@ pub struct JitDedupTable {
     /// Number of occupied (non-empty) slots.
     count: usize,
 }
-
-// SAFETY: JitDedupTable contains raw pointers that are owned (not aliased) and only
-// accessed from the JIT execution thread within a single Engine::run() call.
-unsafe impl Send for JitDedupTable {}
-unsafe impl Sync for JitDedupTable {}
 
 impl std::fmt::Debug for JitDedupTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -44,9 +44,11 @@ fn plan_reuse_invalidates_on_program_change() {
     engine.run().unwrap();
     engine.run().unwrap();
     assert!(engine.execution_profile().unwrap().reused_plan);
-    engine.update_program(program(
-        "relation a(i32); relation c(i32); c(y+5) <-- a(y);",
-    ));
+    engine
+        .update_program(program(
+            "relation a(i32); relation c(i32); c(y+5) <-- a(y);",
+        ))
+        .unwrap();
     engine.run().unwrap();
     assert!(!engine.execution_profile().unwrap().reused_plan);
     engine.materialize();

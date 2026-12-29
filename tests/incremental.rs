@@ -87,7 +87,7 @@ fn additive_rules() {
         path(x, z) <-- edge(x, y), path(y, z);
     "#;
     let prog2 = parse(src2);
-    engine.update_program(prog2);
+    engine.update_program(prog2).unwrap();
     engine.run().unwrap();
     assert_eq!(collect_rel(&engine, "path").len(), 3); // (1,2), (2,3), (1,3)
 }
@@ -130,7 +130,7 @@ fn update_program_adds_new_relation() {
         b(2);
     "#;
     let prog2 = parse(src2);
-    engine.update_program(prog2);
+    engine.update_program(prog2).unwrap();
     engine.run().unwrap();
 
     assert_eq!(collect_rel(&engine, "a"), vec![vec![Value::I32(1)]]);

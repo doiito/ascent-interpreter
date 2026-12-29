@@ -268,12 +268,9 @@ pub fn desugar_repeated_vars(mut rule: RuleNode) -> RuleNode {
                 }
             }
             BodyItemNode::Negation(_) => {}
-            BodyItemNode::Disjunction(_) => {
-                panic!("disjunctions should be desugared before repeated vars")
-            }
-            BodyItemNode::MacroInvocation(m) => {
-                panic!("macro invocations should be expanded: {:?}", m.mac.path)
-            }
+            // Preserve opaque items for callers using this pass on a partial AST.
+            // Program::from_ast diagnoses unsupported rule macros before desugaring.
+            BodyItemNode::Disjunction(_) | BodyItemNode::MacroInvocation(_) => {}
         }
     }
 

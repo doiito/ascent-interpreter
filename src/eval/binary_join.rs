@@ -491,7 +491,7 @@ impl Engine {
         let eligible = |name: &str| {
             self.column_types
                 .get(name)
-                .is_some_and(|cols| cols.iter().all(|col| col.as_deref() == Some("i32")))
+                .is_some_and(|cols| cols.names.iter().all(|col| col.as_deref() == Some("i32")))
                 && !matches!(self.relations.get(name),Some(Relation::Generic(rel)) if rel.is_lattice)
         };
         if !eligible(&head.relation) {

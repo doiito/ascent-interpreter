@@ -7,6 +7,7 @@
 //! for fallback reasons. Other targets use the interpreter.
 //!
 #![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 pub mod eval;
 pub mod ir;
 pub mod syntax;

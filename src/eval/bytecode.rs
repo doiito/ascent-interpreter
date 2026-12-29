@@ -10,6 +10,7 @@
 
 use crate::eval::compiled::{CBinOp, CExpr, CUnOp, eval_binary_op};
 use crate::eval::engine::{Bindings, VarId};
+use crate::eval::error::EvalError;
 use crate::eval::value::Value;
 
 // ─── Instruction set ────────────────────────────────────────────────
@@ -223,7 +224,19 @@ fn emit_short_circuit(
 
 /// Evaluate a bytecode program against the given variable bindings.
 #[inline]
-pub(crate) fn eval_bytecode(program: &BytecodeProgram, bindings: &Bindings) -> Option<Value> {
+pub(crate) fn eval_bytecode(
+    program: &BytecodeProgram,
+    bindings: &Bindings,
+    checked: bool,
+) -> Result<Option<Value>, EvalError> {
+    macro_rules! value {
+        ($v:expr) => {
+            match $v {
+                Some(v) => v,
+                None => return Ok(None),
+            }
+        };
+    }
     let ops = &program.ops;
     let constants = &program.constants;
     let mut stack: Vec<Value> = Vec::with_capacity(8);
@@ -235,32 +248,35 @@ pub(crate) fn eval_bytecode(program: &BytecodeProgram, bindings: &Bindings) -> O
                 stack.push(constants[*idx as usize].clone());
             }
             Op::LoadVar(var_id) => {
-                stack.push(bindings.get(var_id)?.clone());
+                stack.push(value!(bindings.get(var_id)).clone());
             }
             Op::Binary(op) => {
                 let right = stack.pop().expect("bytecode stack underflow");
                 let left = stack.pop().expect("bytecode stack underflow");
-                stack.push(eval_binary_op(*op, &left, &right)?);
+                stack.push(value!(eval_binary_op(*op, &left, &right, checked)?));
             }
             Op::Unary(op) => {
                 let val = stack.pop().expect("bytecode stack underflow");
                 let result = match op {
-                    CUnOp::Neg => val.neg()?,
-                    CUnOp::Not => val.not()?,
+                    CUnOp::Neg if checked && val.signed_min() => {
+                        return Err(EvalError::IntegerOverflow("negation"));
+                    }
+                    CUnOp::Neg => value!(val.neg()),
+                    CUnOp::Not => value!(val.not()),
                     CUnOp::Deref => val,
                 };
                 stack.push(result);
             }
             Op::JumpIfFalse(target) => {
                 let val = stack.pop().expect("bytecode stack underflow");
-                if !val.as_bool()? {
+                if !value!(val.as_bool()) {
                     ip = *target as usize;
                     continue;
                 }
             }
             Op::JumpIfTrue(target) => {
                 let val = stack.pop().expect("bytecode stack underflow");
-                if val.as_bool()? {
+                if value!(val.as_bool()) {
                     ip = *target as usize;
                     continue;
                 }
@@ -276,7 +292,7 @@ pub(crate) fn eval_bytecode(program: &BytecodeProgram, bindings: &Bindings) -> O
         ip += 1;
     }
 
-    stack.pop()
+    Ok(stack.pop())
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────

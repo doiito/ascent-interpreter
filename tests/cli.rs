@@ -153,3 +153,45 @@ fn worker_options_and_phase_timings() {
         }
     }
 }
+
+#[test]
+fn review_errors_do_not_print_partial_program_results() {
+    for (args, message) in [
+        (vec!["fuzz/seeds/macro_body"], "input!"),
+        (vec!["fuzz/seeds/macro_head"], "emit!"),
+        (vec!["--max-rows", "8", "examples/paths.dl"], "8 rows"),
+        (vec!["--max-bytes", "0", "examples/paths.dl"], "0 bytes"),
+        (
+            vec!["--checked-arithmetic", "tests/support/overflow.dl"],
+            "integer overflow",
+        ),
+    ] {
+        let out = cli(&args, "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains(message), "{err}");
+        assert!(out.stdout.is_empty());
+    }
+    for flag in ["--max-rows", "--max-bytes"] {
+        assert_eq!(cli(&[flag, "-1"], "").status.code(), Some(2));
+    }
+    assert!(
+        cli(&["--max-rows", "9", "examples/paths.dl"], "")
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn repl_restores_last_accepted_program_after_limit_error() {
+    let out = cli(
+        &["--max-rows", "1"],
+        "relation a(i32);\na(1);\na(2);\n:source\n:dump\n:quit\n",
+    );
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("relation budget exceeded"));
+    assert!(stdout.contains("(1)"));
+    assert!(!stdout.contains("(2)") && !stderr.contains("a(2);"));
+}

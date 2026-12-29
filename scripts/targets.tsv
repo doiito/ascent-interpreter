@@ -1,6 +1,6 @@
 ascent_compat 28 28
 ascent_v081 9 9
-cli 6 6
+cli 8 8
 comparison 36 21
 engine 53 46
 fuzz_pipeline 20 20
@@ -11,6 +11,7 @@ macro_parity 11 0
 optimization 22 18
 production 7 0
 proptest_syntax 21 21
+review 16 16
 runtime 12 9
 syntax_parity 34 34
 unit_aggregators 11 11

@@ -70,6 +70,7 @@ pub unsafe extern "C" fn jit_cmp_interned(
     data_ptr: usize,
     vtable_ptr: usize,
 ) -> i32 {
+    // SAFETY: Both words come from the same live trait object in this build. Its Arc outlives the call.
     let table: &dyn crate::eval::value::InternTable = unsafe {
         &*std::mem::transmute::<(usize, usize), *const dyn crate::eval::value::InternTable>((
             data_ptr, vtable_ptr,
@@ -88,6 +89,7 @@ pub unsafe extern "C" fn jit_cmp_interned(
 /// `rel` must point to a valid PackedStorage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn packed_count(rel: *const PackedStorage, use_recent: u32) -> usize {
+    // SAFETY: The scan context lends a live, aligned PackedStorage for this read-only count.
     let rel = unsafe { &*rel };
     if use_recent != 0 {
         rel.recent.len()
@@ -102,6 +104,7 @@ pub unsafe extern "C" fn packed_count(rel: *const PackedStorage, use_recent: u32
 /// `rel` must point to a valid PackedStorage with non-empty packed_data.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn packed_data_ptr(rel: *const PackedStorage) -> *const u32 {
+    // SAFETY: The caller keeps the relation and its data stable until the scan ends.
     let rel = unsafe { &*rel };
     rel.packed_data.as_ptr()
 }
@@ -114,6 +117,7 @@ pub unsafe extern "C" fn packed_data_ptr(rel: *const PackedStorage) -> *const u3
 /// `rel` must point to a valid PackedStorage. `seq_idx` must be < recent.len().
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn packed_recent_idx(rel: *const PackedStorage, seq_idx: usize) -> usize {
+    // SAFETY: The recent array is borrowed from the live, immutable scan input.
     let rel = unsafe { &*rel };
     rel.recent[seq_idx]
 }
@@ -129,6 +133,7 @@ pub unsafe extern "C" fn packed_recent_idx(rel: *const PackedStorage, seq_idx: u
 /// `rel` must point to a valid PackedStorage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn packed_recent_ptr(rel: *const PackedStorage) -> *const usize {
+    // SAFETY: No advance or reallocation is allowed while the scan uses this recent pointer.
     let rel = unsafe { &*rel };
     rel.recent.as_ptr()
 }
@@ -147,6 +152,7 @@ pub unsafe extern "C" fn packed_lookup(
     key: u32,
     use_recent: u32,
 ) -> PackedLookupResult {
+    // SAFETY: The caller freezes the packed index from lookup through the last use of its slice.
     let rel = unsafe { &*rel };
     let col = col as usize;
     let indices = rel.lookup_packed(col, key, use_recent != 0);
@@ -165,7 +171,9 @@ pub unsafe extern "C" fn check_not_packed(
     tuple: *const u32,
     arity: usize,
 ) -> u8 {
+    // SAFETY: Membership only reads a valid relation held by the calling frame.
     let rel = unsafe { &*rel };
+    // SAFETY: The emitter filled arity aligned u32 slots on its stack before calling this probe.
     let tuple = unsafe { std::slice::from_raw_parts(tuple, arity) };
     u8::from(!rel.contains_packed_raw(tuple))
 }
@@ -177,6 +185,7 @@ pub const AGG_EMPTY: i64 = i64::MIN;
 /// `rel` must point to a valid PackedStorage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn packed_agg_count(rel: *const PackedStorage) -> u32 {
+    // SAFETY: The checked relation pointer belongs to a live read-only aggregate input.
     let rel = unsafe { &*rel };
     rel.count as u32
 }
@@ -188,6 +197,7 @@ pub unsafe extern "C" fn packed_agg_count(rel: *const PackedStorage) -> u32 {
 /// `rel` must point to a valid PackedStorage with arity > col.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn packed_agg_sum_i32(rel: *const PackedStorage, col: u32) -> i64 {
+    // SAFETY: The frame retains the immutable input for the full sum scan.
     let rel = unsafe { &*rel };
     if rel.count == 0 {
         return AGG_EMPTY;
@@ -208,6 +218,7 @@ pub unsafe extern "C" fn packed_agg_sum_i32(rel: *const PackedStorage, col: u32)
 /// `rel` must point to a valid PackedStorage with arity > col.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn packed_agg_max_i32(rel: *const PackedStorage, col: u32) -> i64 {
+    // SAFETY: The frame retains the immutable input for the full maximum scan.
     let rel = unsafe { &*rel };
     if rel.count == 0 {
         return AGG_EMPTY;
@@ -231,6 +242,7 @@ pub unsafe extern "C" fn packed_agg_max_i32(rel: *const PackedStorage, col: u32)
 /// `rel` must point to a valid PackedStorage with arity > col.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn packed_agg_min_i32(rel: *const PackedStorage, col: u32) -> i64 {
+    // SAFETY: The frame retains the immutable input for the full minimum scan.
     let rel = unsafe { &*rel };
     if rel.count == 0 {
         return AGG_EMPTY;
@@ -261,7 +273,9 @@ pub unsafe extern "C" fn packed_push_result(
     tuple: *const u32,
     arity: u32,
 ) {
+    // SAFETY: This rule owns the output vector exclusively until the callback returns.
     let results = unsafe { &mut *results };
+    // SAFETY: All arity words in the separate aligned stack tuple are initialized before this call.
     let slice = unsafe { std::slice::from_raw_parts(tuple, arity as usize) };
     results.push((head_idx, slice.to_vec()));
 }
@@ -294,12 +308,15 @@ pub struct StratumFlusher {
 /// All pointers in `flusher` must be valid for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jit_stratum_flush_advance(flusher: *mut StratumFlusher) -> u8 {
+    // SAFETY: At the iteration boundary the caller relinquishes its exclusive flusher for this call.
     let flusher = unsafe { &mut *flusher };
 
     for rule_info in &mut flusher.rules {
+        // SAFETY: Each rule owns a separate live buffer. No producer runs during this drain.
         let results = unsafe { &mut *rule_info.results };
         for (head_idx, packed_vals) in results.drain(..) {
             if let Some(&rel_ptr) = rule_info.head_rels.get(head_idx) {
+                // SAFETY: No scans are live and each head is borrowed only for one insertion, even for repeated heads.
                 let rel = unsafe { &mut *rel_ptr };
                 rel.insert_packed_raw(&packed_vals);
             }
@@ -308,6 +325,7 @@ pub unsafe extern "C" fn jit_stratum_flush_advance(flusher: *mut StratumFlusher)
 
     let mut changed = false;
     for &rel_ptr in &flusher.all_packed_rels {
+        // SAFETY: All drains have ended. The relation list is stable and each mutation ends before the next.
         let rel = unsafe { &mut *rel_ptr };
         if rel.advance() {
             changed = true;
@@ -455,11 +473,6 @@ pub struct LookupSpec {
     pub use_recent: u32,
 }
 
-// SAFETY: LookupSpec contains raw pointers that are owned (not aliased) and only
-// accessed from the JIT execution thread within a single Engine::run() call.
-unsafe impl Send for LookupSpec {}
-unsafe impl Sync for LookupSpec {}
-
 const _: () = {
     assert!(std::mem::size_of::<LookupSpec>() == 16);
     assert!(std::mem::offset_of!(LookupSpec, rel) == 0);
@@ -481,11 +494,6 @@ pub struct JitRelSpec {
     pub use_recent: u32,
     pub _pad: u32,
 }
-
-// SAFETY: JitRelSpec contains raw pointers that are owned (not aliased) and only
-// accessed from the JIT execution thread within a single Engine::run() call.
-unsafe impl Send for JitRelSpec {}
-unsafe impl Sync for JitRelSpec {}
 
 const _: () = {
     assert!(std::mem::size_of::<JitRelSpec>() == 16);
@@ -548,11 +556,6 @@ pub struct StratumStage4Ctx {
     pub iterations: super::Iterations,
 }
 
-// SAFETY: StratumStage4Ctx contains raw pointers that are owned (not aliased) and only
-// accessed from the JIT execution thread within a single Engine::run() call.
-unsafe impl Send for StratumStage4Ctx {}
-unsafe impl Sync for StratumStage4Ctx {}
-
 pub type StratumStage4Fn = unsafe extern "C" fn(*mut StratumStage4Ctx);
 
 #[cfg(target_pointer_width = "64")]
@@ -583,7 +586,9 @@ pub unsafe extern "C" fn packed_try_insert(
     tuple: *const u32,
     arity: u32,
 ) -> u8 {
+    // SAFETY: The emitter lends the destination exclusively for insertion, with no outstanding scan of it.
     let rel = unsafe { &mut *rel };
+    // SAFETY: The input stack tuple is initialized, u32-aligned and separate from destination storage.
     let slice = unsafe { std::slice::from_raw_parts(tuple, arity as usize) };
     rel.insert_packed_raw(slice) as u8
 }
@@ -598,6 +603,7 @@ pub unsafe extern "C" fn packed_try_insert(
 pub unsafe extern "C" fn jit_stratum_advance(rels: *const *mut PackedStorage, n_rels: u32) -> u8 {
     let mut changed = false;
     for i in 0..n_rels as usize {
+        // SAFETY: i is below n_rels and each live relation is advanced serially outside the scan.
         let rel = unsafe { &mut **rels.add(i) };
         if rel.advance() {
             changed = true;
@@ -624,11 +630,6 @@ pub struct NativeScanSpec {
     pub _pad: u32,
 }
 
-// SAFETY: NativeScanSpec contains raw pointers that are owned (not aliased) and only
-// accessed from the JIT execution thread within a single Engine::run() call.
-unsafe impl Send for NativeScanSpec {}
-unsafe impl Sync for NativeScanSpec {}
-
 /// Spec for one slot in the `head_rels` buffer.
 ///
 /// repr(C) layout (8 bytes on 64-bit):
@@ -637,11 +638,6 @@ unsafe impl Sync for NativeScanSpec {}
 pub struct NativeHeadSpec {
     pub rel: *mut PackedStorage,
 }
-
-// SAFETY: NativeHeadSpec contains raw pointers that are owned (not aliased) and only
-// accessed from the JIT execution thread within a single Engine::run() call.
-unsafe impl Send for NativeHeadSpec {}
-unsafe impl Sync for NativeHeadSpec {}
 
 /// Context for the JIT-native Stage 4 hot path.
 ///
@@ -701,11 +697,6 @@ pub struct StratumStage4NativeCtx {
     pub iterations: super::Iterations,
 }
 
-// SAFETY: StratumStage4NativeCtx contains raw pointers that are owned (not aliased)
-// and only accessed from the JIT execution thread within a single Engine::run() call.
-unsafe impl Send for StratumStage4NativeCtx {}
-unsafe impl Sync for StratumStage4NativeCtx {}
-
 /// Type alias for the JIT-native Stage 4 function pointer.
 #[allow(dead_code)]
 pub type StratumStage4NativeFn = unsafe extern "C" fn(*mut StratumStage4NativeCtx);
@@ -753,12 +744,15 @@ pub struct StratumStage4NativeRuntime {
 /// `ctx` must point to a valid `StratumStage4NativeCtx` with all sub-pointers valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jit_advance_native(ctx: *mut StratumStage4NativeCtx) -> u8 {
+    // SAFETY: The active native invocation owns this frame exclusively between two scans.
     let ctx = unsafe { &mut *ctx };
 
     let advance_slice =
+        // SAFETY: The runtime owns the boxed advance array of n_advance_rels pointers for the whole call.
         unsafe { std::slice::from_raw_parts(ctx.advance_rels, ctx.n_advance_rels as usize) };
     let mut changed = false;
     for &rel_ptr in advance_slice {
+        // SAFETY: The scan has ended. This one relation is exclusively borrowed until the next loop iteration.
         let rel = unsafe { &mut *rel_ptr };
         // Skip JitHashIndex rebuild: the asm native path reads JitColIndex directly
         // via jit_native and never consults jit_indices. Hash indices are never needed.
@@ -775,8 +769,10 @@ pub unsafe extern "C" fn jit_advance_native(ctx: *mut StratumStage4NativeCtx) ->
 
     // Refresh scan_rels and total_rels: jit_native was just rebuilt.
     let scan_specs =
+        // SAFETY: The frame's boxed scan spec array has exactly n_scan_rels initialized entries.
         unsafe { std::slice::from_raw_parts(ctx.scan_specs, ctx.n_scan_rels as usize) };
     for (i, spec) in scan_specs.iter().enumerate() {
+        // SAFETY: Advance is complete and each scan spec names a live relation held by the engine.
         let ps = unsafe { &*spec.rel };
         if let Some(native) = ps.jit_native.as_ref() {
             let jit_rel_ptr = if spec.use_recent != 0 {
@@ -784,22 +780,28 @@ pub unsafe extern "C" fn jit_advance_native(ctx: *mut StratumStage4NativeCtx) ->
             } else {
                 native.total.as_ref() as *const JitRelData as *mut JitRelData
             };
+            // SAFETY: The scan pointer buffer has one writable entry per scan spec. The previous scan has ended.
             unsafe { *ctx.scan_rels.add(i) = jit_rel_ptr };
             // total_rels always points at the total version.
             let total_ptr = native.total.as_ref() as *const JitRelData as *mut JitRelData;
+            // SAFETY: The parallel total pointer buffer has the same length as the scan spec array.
             unsafe { *ctx.total_rels.add(i) = total_ptr };
         }
     }
 
     // Refresh head_rels and head_total_rels: advance_jit() rebuilt jit_native.
     let head_specs =
+        // SAFETY: The runtime retains the boxed head spec array matching n_head_rels.
         unsafe { std::slice::from_raw_parts(ctx.head_specs, ctx.n_head_rels as usize) };
     for (i, spec) in head_specs.iter().enumerate() {
+        // SAFETY: Each head spec refers to a stable relation after advance and before the next scan.
         let ps = unsafe { &*spec.rel };
         if let Some(native) = ps.jit_native.as_ref() {
             let new_ptr = native.new.as_ref() as *const JitRelData as *mut JitRelData;
             let total_ptr = native.total.as_ref() as *const JitRelData as *mut JitRelData;
+            // SAFETY: i is a valid head index and no writer is using the previous output pointer.
             unsafe { *ctx.head_rels.add(i) = new_ptr };
+            // SAFETY: The total pointer array has one exclusive cell per head spec, distinct from head_rels.
             unsafe { *ctx.head_total_rels.add(i) = total_ptr };
         }
     }
@@ -819,15 +821,18 @@ pub unsafe extern "C" fn jit_advance_native(ctx: *mut StratumStage4NativeCtx) ->
 /// `ctx` must point to a valid `StratumStage4Ctx` with all sub-pointers valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jit_stratum_advance_s4(ctx: *mut StratumStage4Ctx) -> u8 {
+    // SAFETY: Forward the caller's exclusive live frame unchanged to the implementation.
     unsafe { jit_stratum_advance_s4_inner(ctx) }
 }
 
 unsafe fn jit_stratum_advance_s4_inner(ctx: *mut StratumStage4Ctx) -> u8 {
+    // SAFETY: The packed entry pauses all scans while this callback has exclusive access to the frame.
     let ctx = unsafe { &mut *ctx };
     // Stage 4 uses advance_jit() which skips recent_col_indices rebuild.
     // recent_col_indices is interpreter-only; Stage 4 uses jit_recent_indices instead.
     let mut changed = false;
     for i in 0..ctx.n_all_rels as usize {
+        // SAFETY: i is bounded by the runtime's relation count. Each mutable borrow ends before the next.
         let rel = unsafe { &mut **ctx.all_rels.add(i) };
         // Non-native asm reads packed_data_ptr + JitHashIndex, never jit_native.
         // Skip jit_native rebuild to avoid O(n³) JitColIndex full-rebuild each step.
@@ -838,13 +843,16 @@ unsafe fn jit_stratum_advance_s4_inner(ctx: *mut StratumStage4Ctx) -> u8 {
     let changed = u8::from(ctx.iterations.advance(changed));
     // Refresh handles — advance_jit() rebuilt jit_indices / jit_recent_indices; copy fresh pointers.
     for i in 0..ctx.total_handles as usize {
+        // SAFETY: The boxed lookup specs stay alive and i is below the number of initialized specs.
         let spec = unsafe { &*ctx.lookup_specs.add(i) };
+        // SAFETY: The current run populated this spec from its live input after the last relocation.
         let ps = unsafe { &*spec.rel };
         let idx: &crate::eval::jit_index::JitHashIndex = if spec.use_recent != 0 {
             &ps.jit_recent_indices[spec.col as usize]
         } else {
             &ps.jit_indices[spec.col as usize]
         };
+        // SAFETY: One writable handle per spec is reserved and the previous probe has ended.
         let handle = unsafe { &mut *ctx.handles_buf.add(i) };
         handle.entries = idx.entries_ptr;
         handle.values = idx.values_ptr;
@@ -855,7 +863,9 @@ unsafe fn jit_stratum_advance_s4_inner(ctx: *mut StratumStage4Ctx) -> u8 {
     // These are used by the asm backend to read count and data pointer inline.
     if !ctx.jit_rel_specs.is_null() && !ctx.jit_rel_ptrs.is_null() {
         for i in 0..ctx.total_jit_rels as usize {
+            // SAFETY: The runtime retains one initialized projection spec for each pointer being refreshed.
             let spec = unsafe { &*ctx.jit_rel_specs.add(i) };
+            // SAFETY: The rel pointer belongs to the active engine and advance has finished mutating it.
             let ps = unsafe { &*spec.rel };
             if let Some(native) = ps.jit_native.as_ref() {
                 let jrel: *const storage::JitRelData = if spec.use_recent != 0 {
@@ -863,6 +873,7 @@ unsafe fn jit_stratum_advance_s4_inner(ctx: *mut StratumStage4Ctx) -> u8 {
                 } else {
                     native.total.as_ref() as *const storage::JitRelData
                 };
+                // SAFETY: The projection array has one writable slot per spec and is idle until the next scan.
                 unsafe { *ctx.jit_rel_ptrs.add(i) = jrel };
             }
         }

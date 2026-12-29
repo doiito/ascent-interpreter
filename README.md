@@ -4,7 +4,7 @@ Parse and evaluate [Ascent](https://github.com/s-arash/ascent) Datalog rules at 
 
 [doiito/ascent-interpreter](https://github.com/doiito/ascent-interpreter) is maintained independently from its origin, [pterror/ascent-interpreter](https://github.com/pterror/ascent-interpreter). This repository owns its roadmap, tests and releases. The shared history and licensing remain intact. The reference for language comparisons is [Ascent 0.8.1](https://docs.rs/ascent/0.8.1/ascent/).
 
-**Release status.** This is a development candidate. Native x86-64 and ARM64 under QEMU each passed 455 full-feature and 316 interpreter-only integration tests. The x86-64 sanitizer run passed 170 tests with leak detection enabled. On the shared host all eight controlled medians met the regression budget. The candidate's ten variability measurements ranged from 0.5% to 1.6%, but the previous build reached 10.4% on one workload and the paired stability check failed. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware. See the [recorded measurements](docs/requirements/history.md) before deploying.
+**Release status.** This is a development candidate. The [current inventory](scripts/targets.tsv) requires 473 full-feature, 334 interpreter-only and 186 ASan integration tests. The two functional inventories run on native x86-64 and ARM64 under QEMU. The sanitizer suite runs on x86-64 with leak detection. [Validation history](docs/requirements/history.md) preserves results by revision, including the previous paired stability failure on a shared host. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware.
 
 The [documentation overview](docs/index.md) links the [CLI guide](docs/guide/getting-started.md), [Rust embedding guide](docs/guide/embedding.md) and [execution architecture](docs/reference/architecture.md).
 
@@ -23,7 +23,7 @@ CI artifacts expire according to the repository retention policy. Branch builds 
 
 ### Tagged releases
 
-Choose a version on [GitHub Releases](https://github.com/doiito/ascent-interpreter/releases). Download `SHA256SUMS` and the matching `.tar.gz` to an empty directory. Use `x86_64-unknown-linux-gnu` for x86-64 Linux with glibc or `aarch64-unknown-linux-musl` for ARM64 Linux. Each archive contains the CLI, its build record, README, changelog and a sample graph.
+Choose a version on [GitHub Releases](https://github.com/doiito/ascent-interpreter/releases). Download `SHA256SUMS` and the matching `.tar.gz` to an empty directory. Use `x86_64-unknown-linux-gnu` for x86-64 Linux with glibc or `aarch64-unknown-linux-musl` for ARM64 Linux. Each archive contains the CLI, its build record, README, changelog, both license texts and a sample graph.
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -56,6 +56,18 @@ edge(3, 4);
 path(x, y) <-- edge(x, y);
 path(x, z) <-- path(x, y), edge(y, z);
 ```
+
+## Input checks and execution limits
+
+Write values of the declared type. For example, an `i32` column accepts `Value::I32(7)` and rejects a string or an `i64`. Register custom types under their declared names. Handle the result of `engine.update_program(new_program)?` when changing rules. Changing an existing relation's schema requires a new engine. AST consumers should handle `None` from `HeadItemNode::clause()`. Default lowering rejects unresolved rule macros, including calls inside disjunctions and multi-head rules.
+
+```bash
+cargo run --release --locked --offline -- --checked-arithmetic --max-rows 9 --max-bytes 4096 examples/paths.dl
+```
+
+The graph has three edges and six paths. A row limit of eight fails. In Rust use `engine.set_checked_arithmetic(true)` and `engine.set_relation_limits(Some(9), Some(4096))?`. Integer arithmetic wraps by default. Checked evaluation reports overflow and preserves explicit cast semantics. Both controls bypass native code. Relation budgets also disable compact joins and mutable relation access.
+
+Budgets count unique rows and logical payloads across the engine, including pending rule output. Opaque custom values support row limits only. Use process limits for total memory and CPU. A failed rule discards its buffered output. Rebuild from input after errors because earlier rules can already have committed. See the [embedding guide](docs/guide/embedding.md) and [review record](docs/requirements/review.md).
 
 ## Changes in this fork
 
@@ -205,6 +217,7 @@ scripts/check.sh feature F05
 scripts/check.sh feature F07
 scripts/check.sh feature F08
 scripts/check.sh feature F10
+scripts/check.sh feature F12
 scripts/check.sh verified
 scripts/check.sh perf
 ```
@@ -234,4 +247,4 @@ The performance gate covers transitive closure and triangle detection in interpr
 
 ## License
 
-MIT OR Apache-2.0
+[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)

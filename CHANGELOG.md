@@ -4,6 +4,9 @@
 
 ### Added
 
+- Optional checked arithmetic and engine-wide row and logical byte limits for CLI and Rust callers.
+- Both license texts in each Linux package and automatic checks against the test inventory.
+
 - Automatic `release-assets` packages and a download link in each successful CI run, including pushes to master, pull requests and manual builds.
 - GitHub Release builds for Linux x86-64 (GNU) and ARM64 (musl), with a manual rehearsal, per-archive JIT checks and SHA-256 verification.
 - Tag and lockfile validation, automatic prerelease detection and safe retries for existing releases.
@@ -26,6 +29,9 @@
 
 ### Changed
 
+- Engine writes validate declared column types. `update_program` returns a result and rejects schema changes. `HeadItemNode::clause` returns an option.
+- Split rule traversal and x86-64 probes into dedicated modules. Require local safety explanations for low-level operations.
+
 - Balance parallel joins by neighbor count, split large groups in order and share the candidate budget across partitions and delta passes.
 - Read full packed i32 pairs directly and commit private result buffers in order. Inspect `packed_views`, `parallel_slots` and `peak_partition_slots` with `--profile`.
 
@@ -40,6 +46,8 @@
 - Unknown aggregators, unbound aggregate inputs and malformed percentile parameters now fail during engine compilation.
 
 ### Fixed
+
+- Reject unresolved macros during lowering, including nested body calls and mixed heads. Restore the last accepted REPL input after a failed edit.
 
 - Publish performance reports atomically so a reader never observes a truncated JSON update.
 

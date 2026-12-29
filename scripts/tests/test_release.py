@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -44,6 +45,16 @@ class ReleaseTests(unittest.TestCase):
             path.write_bytes(release.archive(version, self.commit, target, binary))
             self.assertEqual(release.read_archive(path, version, self.commit, target), binary)
         return release.verify(version, self.commit, self.folder, create=True)
+
+    def test_archives_ship_both_license_texts(self):
+        for path in self.archives()[:2]:
+            with tarfile.open(path) as archive:
+                root = path.name.removesuffix(".tar.gz")
+                for name, marker in [("LICENSE-MIT", b"Permission is hereby granted"),
+                                     ("LICENSE-APACHE", b"END OF TERMS AND CONDITIONS")]:
+                    content = archive.extractfile(f"{root}/{name}").read()
+                    self.assertIn(marker, content)
+                    self.assertEqual(content, Path(name).read_bytes())
 
     def test_complete_archives_and_checksums(self):
         first, second, sums = self.archives()

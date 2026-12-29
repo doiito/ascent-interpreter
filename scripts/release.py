@@ -91,7 +91,7 @@ def contents(tag, commit, target, binary):
                 repository="https://github.com/doiito/ascent-interpreter",
                 binary_sha256=hashlib.sha256(binary).hexdigest())
     return {NAME: binary, "BUILD.json": (json.dumps(info, indent=2) + "\n").encode(),
-            **{p: Path(p).read_bytes() for p in ("README.md", "CHANGELOG.md", EXAMPLE)}}
+            **{p: Path(p).read_bytes() for p in ("README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE", EXAMPLE)}}
 
 
 def archive(tag, commit, target, binary):

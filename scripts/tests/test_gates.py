@@ -89,6 +89,32 @@ class GateTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 guard.check_output({"engine": (1, 1)}, path, False, {("engine", "expected")})
 
+    def test_documented_unsafe_policy(self):
+        source = Path("src/lib.rs").read_text()
+        guard.check_unsafe_policy(source)
+        with self.assertRaises(SystemExit):
+            guard.check_unsafe_policy(source.replace("deny(clippy::undocumented_unsafe_blocks)", "allow(unsafe_code)"))
+
+    def test_source_size_boundary(self):
+        guard.check_source_size("unit.rs", "line\n" * 2999)
+        with self.assertRaises(SystemExit):
+            guard.check_source_size("unit.rs", "line\n" * 3000)
+
+    def test_readme_counts_follow_inventory(self):
+        targets = guard.inventory()
+        readme = Path("README.md").read_text()
+        guard.check_readme_inventory(targets, readme)
+        for name in ("review", "cli"):
+            for index in (0, 1):
+                changed = copy.deepcopy(targets)
+                values = list(changed[name])
+                values[index] += 1
+                changed[name] = values
+                with self.assertRaises(SystemExit):
+                    guard.check_readme_inventory(changed, readme)
+        with self.assertRaises(SystemExit):
+            guard.check_readme_inventory(targets, readme.replace("ASan integration tests", "checks"))
+
     def test_fuzz_lock_tracks_interpreter(self):
         package = dict(name="ascent-interpreter", version="1.0.0")
         harness = dict(name="ascent-fuzz", dependencies=[package["name"]])
