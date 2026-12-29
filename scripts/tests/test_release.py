@@ -50,7 +50,8 @@ class ReleaseTests(unittest.TestCase):
         for path in self.archives()[:2]:
             with tarfile.open(path) as archive:
                 root = path.name.removesuffix(".tar.gz")
-                for name, marker in [("LICENSE-MIT", b"Permission is hereby granted"),
+                for name, marker in [("examples/macros.dl", b"macro emit"),
+                                     ("LICENSE-MIT", b"Permission is hereby granted"),
                                      ("LICENSE-APACHE", b"END OF TERMS AND CONDITIONS")]:
                     content = archive.extractfile(f"{root}/{name}").read()
                     self.assertIn(marker, content)

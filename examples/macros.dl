@@ -1,0 +1,14 @@
+relation edge(i32, i32);
+relation two_hop(i32, i32);
+relation mirror(i32, i32);
+
+macro step($x: ident, $y: ident) { edge($x, $y) }
+macro hops($x: ident, $mid: ident, $y: ident) {
+    step!($x, $mid), step!($mid, $y)
+}
+macro emit($x: expr, $y: expr) { two_hop($x, $y), mirror($y, $x) }
+
+edge(1, 2);
+edge(2, 3);
+edge(3, 4);
+emit!(x, y) <-- hops!(x, mid, y);

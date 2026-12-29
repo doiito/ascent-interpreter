@@ -311,3 +311,22 @@ fizz(x) <-- divisible(x, 3), !divisible(x, 5);
 buzz(x) <-- divisible(x, 5), !divisible(x, 3);
 fizz_buzz(x) <-- divisible(x, 3), divisible(x, 5);
 ```
+
+## Program-local macros
+
+Choose `--expand-macros` or `Program::from_ast_with_macros(ast)`. Default lowering returns an error for any rule-level invocation or definition.
+
+```text
+relation edge(i32, i32);
+relation out(i32, i32);
+macro step($x: ident, $y: ident) { edge($x, $y) }
+macro double($n: expr) { out($n * 2, $n) }
+edge(1, 2);
+double!(x + y) <-- step!(x, y);
+```
+
+This yields `out(6, 3)`. An `ident` argument must be one identifier. An `expr` is grouped to preserve precedence. Use `ident` to introduce bindings. Use a comma-separated list of heads or body clauses as a template. Calls can nest and can occur inside a disjunction. Include the final semicolon at the call site. Templates can name relations, calls, literals and explicit parameters. Pass every variable through a parameter. Implicit variable capture and arbitrary host macro execution are unsupported.
+
+Duplicate definitions, missing parameters, bad arguments, unresolved calls, cycles and invalid fragments fail the whole lowering request. Fragment syntax is checked in context when invoked. The interpreter expands calls before desugaring disjunctions, patterns, wildcards and repeated variables.
+
+The opt-in path permits 12 nested calls and 1,024 invocations across the program. Definitions take at most 32 parameters. A template body and an argument list each allow 4,096 bytes of rendered tokens, with 256 tokens per body or generated fragment and 128 per argument list. Group nesting is limited to 24. Each expanded list has at most 256 items. Expansion accounts for the Cartesian product of disjunctions before materializing rules. Its budgets are 16,384 replicated head and body nodes and 1 MiB of rendered expansion text, including intermediate calls. Apply separate input and process limits to untrusted programs.

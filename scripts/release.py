@@ -18,6 +18,20 @@ DIST = Path("target/dist")
 LIMIT = 64 * 1024 * 1024
 SUMS = "SHA256SUMS"
 EXAMPLE = "examples/paths.dl"
+MACRO_EXAMPLE = "examples/macros.dl"
+MACRO_OUTPUT = """edge (3 tuples):
+  (1, 2)
+  (2, 3)
+  (3, 4)
+
+mirror (2 tuples):
+  (3, 1)
+  (4, 2)
+
+two_hop (2 tuples):
+  (1, 3)
+  (2, 4)
+"""
 OUTPUT = """edge (3 tuples):
   (1, 2)
   (2, 3)
@@ -91,7 +105,7 @@ def contents(tag, commit, target, binary):
                 repository="https://github.com/doiito/ascent-interpreter",
                 binary_sha256=hashlib.sha256(binary).hexdigest())
     return {NAME: binary, "BUILD.json": (json.dumps(info, indent=2) + "\n").encode(),
-            **{p: Path(p).read_bytes() for p in ("README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE", EXAMPLE)}}
+            **{p: Path(p).read_bytes() for p in ("README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE", EXAMPLE, MACRO_EXAMPLE)}}
 
 
 def archive(tag, commit, target, binary):
@@ -149,7 +163,15 @@ def smoke(binary, target):
                         "missing native execution evidence")
             else:
                 require("adjacency_builds=1 adjacency_reuses=2" in result.stderr, "missing index reuse")
-            print(f"{target} jit={jit} verified six reachable pairs")
+            result = subprocess.run([*runner, str(program), "--profile", *flags,
+                                     "--expand-macros", MACRO_EXAMPLE],
+                                    capture_output=True, check=True, text=True, timeout=60)
+            require(result.stdout == MACRO_OUTPUT, "unexpected macro expansion result")
+            require(result.stderr.count("path=Jit ") == int(jit), "unexpected macro JIT path")
+            if jit:
+                require(f"JIT {arch} compiled=1 cache_hits=0 fallback=0" in result.stderr.splitlines(),
+                        "missing macro native execution evidence")
+            print(f"{target} jit={jit} verified six reachable pairs and local macros")
 
 
 def package(tag, commit, target, folder=DIST):

@@ -68,6 +68,7 @@ def matrix_evidence(targets, matrix=None):
     expected.update({"F10-01", "F10-02", "F10-03", "F10-04", "F10-05"})
     expected.add("F11-01")
     expected.update(f"F12-{n:02}" for n in range(1, 10))
+    expected.update(f"F13-{n:02}" for n in range(1, 5))
     backlog = {"F05-05"}
     require(requirements.keys() == expected, "incomplete requirements coverage")
     tracked = {key for key in expected if not key.startswith(("F01-", "F02-", "F03-"))}
@@ -103,6 +104,12 @@ def matrix_evidence(targets, matrix=None):
         "bounded_incremental_evaluation_refunds_rebuilt_relations", "budgets_precede_native_and_parallel_writes"))
     evidence.update(("cli", name) for name in ("review_errors_do_not_print_partial_program_results",
                                              "repl_restores_last_accepted_program_after_limit_error"))
+    evidence.add(("cli", "explicit_extensions_control_cli_and_repl"))
+    evidence.update(("extensions", name) for name in (
+        "macros_expand_early_and_preserve_expression_precedence",
+        "macros_reject_captures_invalid_calls_and_recursion", "expansion_bounds_apply_before_disjunction_desugaring",
+        "dependencies_repeated_writes_and_negation_are_barriers", "layer_limits_and_native_priority_prevent_dispatch",
+        "oversized_parallel_batch_replays_without_partial_output"))
     return evidence
 
 
@@ -189,10 +196,11 @@ FEATURE_SUITES = {
     "F07": {"cli", "optimization", "jit", "production", "incremental"},
     "F08": {"cli", "optimization", "runtime", "production", "incremental", "internal"},
     "F10": {"cli", "optimization", "incremental", "production"},
+    "F13": {"extensions", "cli", "review", "optimization", "incremental"},
     "F12": {"review", "cli", "fuzz_pipeline", "unit_ast", "unit_desugar", "unit_ir",
             "engine", "internal", "runtime", "incremental", "optimization", "jit", "production"},
 }
-ASAN_SUITES = {"review", "internal", "jit", "production", "ascent_v081", "runtime", "optimization"}
+ASAN_SUITES = {"extensions", "review", "internal", "jit", "production", "ascent_v081", "runtime", "optimization"}
 
 
 if __name__ == "__main__":

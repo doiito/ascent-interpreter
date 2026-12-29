@@ -9,6 +9,8 @@ use crate::eval::compiled::{CBinOp, CExpr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+#[path = "binary_join/layers.rs"]
+mod layers;
 #[path = "binary_join/partition.rs"]
 mod partition;
 use partition::Part;
@@ -28,6 +30,11 @@ pub struct JoinStats {
     pub evaluations: usize,
     pub parallel_evaluations: usize,
     pub peak_workers: usize,
+    /// Committed groups of independent strata in a full evaluation.
+    pub layer_batches: usize,
+    pub parallel_strata: usize,
+    pub peak_layer_workers: usize,
+    pub layer_capacity_fallbacks: usize,
     pub sparse_indices: usize,
     pub capacity_fallbacks: usize,
     /// Actual constructions, including work discarded on capacity rejection.
@@ -48,6 +55,7 @@ pub struct JoinStats {
 pub(super) struct Config {
     pub enabled: bool,
     pub workers: usize,
+    pub layer_workers: usize,
     pub stats: JoinStats,
 }
 
@@ -56,6 +64,7 @@ impl Default for Config {
         Self {
             enabled: true,
             workers: 1,
+            layer_workers: 1,
             stats: JoinStats::default(),
         }
     }
@@ -458,7 +467,25 @@ impl Probe<'_> {
     }
 }
 
+fn check_workers(workers: usize) -> Result<(), EvalError> {
+    if !(1..=MAX_WORKERS).contains(&workers) {
+        return Err(EvalError::JoinWorker("expected 1 to 32 workers".into()));
+    }
+    if cfg!(target_family = "wasm") && workers > 1 {
+        return Err(EvalError::JoinWorker(
+            "WASI requires a single worker".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Engine {
+    fn i32_join_relation(&self, name: &str) -> bool {
+        self.column_types.get(name).is_some_and(|cols| {
+            !cols.lattice && cols.names.iter().all(|col| col.as_deref() == Some("i32"))
+        })
+    }
+
     /// Select the compact i32 join path. Enabled by default. JIT routing comes first.
     pub fn set_compact_joins(&mut self, enabled: bool) {
         self.joins.enabled = enabled;
@@ -466,9 +493,7 @@ impl Engine {
 
     /// Maximum workers per eligible rule, including the serial case. Default 1.
     pub fn set_join_workers(&mut self, workers: usize) -> Result<(), EvalError> {
-        if !(1..=MAX_WORKERS).contains(&workers) {
-            return Err(EvalError::JoinWorker("expected 1 to 32 workers".into()));
-        }
+        check_workers(workers)?;
         self.joins.workers = workers;
         Ok(())
     }
@@ -488,13 +513,7 @@ impl Engine {
             return Ok(false);
         };
         let head = &rule.heads[0];
-        let eligible = |name: &str| {
-            self.column_types
-                .get(name)
-                .is_some_and(|cols| cols.names.iter().all(|col| col.as_deref() == Some("i32")))
-                && !matches!(self.relations.get(name),Some(Relation::Generic(rel)) if rel.is_lattice)
-        };
-        if !eligible(&head.relation) {
+        if !self.i32_join_relation(&head.relation) {
             return Ok(false);
         }
         let mut inputs = Vec::with_capacity(3);
@@ -502,7 +521,7 @@ impl Engine {
             let CBodyItem::Clause(c) = item else {
                 return Ok(false);
             };
-            if !eligible(&c.relation) {
+            if !self.i32_join_relation(&c.relation) {
                 return Ok(false);
             }
             let Some(rel) = self.relations.get(&c.relation) else {
@@ -624,18 +643,21 @@ impl Engine {
             .relations
             .get_mut(&head.relation)
             .expect("known join head");
-        let width = head.args.len();
-        #[cfg(feature = "specialized")]
-        if let Relation::Packed(packed) = dest {
-            for row in rows {
-                packed.insert_packed_raw(&row.map(|v| v as u32)[..width]);
-            }
-            packed.ensure_interp_synced();
-            return Ok(true);
-        }
-        for row in rows {
-            dest.insert(row[..width].iter().copied().map(Value::I32).collect());
-        }
+        write_rows(dest, head.args.len(), rows);
         Ok(true)
+    }
+}
+
+fn write_rows(dest: &mut Relation, width: usize, rows: impl Iterator<Item = [i32; 3]>) {
+    #[cfg(feature = "specialized")]
+    if let Relation::Packed(packed) = dest {
+        for row in rows {
+            packed.insert_packed_raw(&row.map(|v| v as u32)[..width]);
+        }
+        packed.ensure_interp_synced();
+        return;
+    }
+    for row in rows {
+        dest.insert(row[..width].iter().copied().map(Value::I32).collect());
     }
 }

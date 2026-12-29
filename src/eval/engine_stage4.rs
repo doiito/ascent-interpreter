@@ -72,6 +72,9 @@ impl Engine {
             let before = jit.asm_buffers.len();
             let result = jit.compile(stratum_key, self.var_count, rules, &intern_cmps);
             self.jit_stats.emitted_buffers += jit.asm_buffers.len() - before;
+            for entry in &jit.asm_buffers[before..] {
+                self.jit_stats.emitted_code_bytes += entry.code_len();
+            }
             match result {
                 Ok(compiled) => compiled,
                 Err(reason) => {

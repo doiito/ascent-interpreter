@@ -4,7 +4,7 @@ Parse and evaluate [Ascent](https://github.com/s-arash/ascent) Datalog rules at 
 
 [doiito/ascent-interpreter](https://github.com/doiito/ascent-interpreter) is maintained independently from its origin, [pterror/ascent-interpreter](https://github.com/pterror/ascent-interpreter). This repository owns its roadmap, tests and releases. The shared history and licensing remain intact. The reference for language comparisons is [Ascent 0.8.1](https://docs.rs/ascent/0.8.1/ascent/).
 
-**Release status.** This is a development candidate. The [current inventory](scripts/targets.tsv) requires 473 full-feature, 334 interpreter-only and 186 ASan integration tests. The two functional inventories run on native x86-64 and ARM64 under QEMU. The sanitizer suite runs on x86-64 with leak detection. [Validation history](docs/requirements/history.md) preserves results by revision, including the previous paired stability failure on a shared host. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware.
+**Release status.** This is a development candidate. The [current inventory](scripts/targets.tsv) requires 483 full-feature, 344 interpreter-only and 195 ASan integration tests. The two functional inventories run on native x86-64 and ARM64 under QEMU. The sanitizer suite runs on x86-64 with leak detection. [Validation history](docs/requirements/history.md) preserves results by revision, including the latest paired performance failure on a shared host. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware.
 
 The [documentation overview](docs/index.md) links the [CLI guide](docs/guide/getting-started.md), [Rust embedding guide](docs/guide/embedding.md) and [execution architecture](docs/reference/architecture.md).
 
@@ -23,7 +23,7 @@ CI artifacts expire according to the repository retention policy. Branch builds 
 
 ### Tagged releases
 
-Choose a version on [GitHub Releases](https://github.com/doiito/ascent-interpreter/releases). Download `SHA256SUMS` and the matching `.tar.gz` to an empty directory. Use `x86_64-unknown-linux-gnu` for x86-64 Linux with glibc or `aarch64-unknown-linux-musl` for ARM64 Linux. Each archive contains the CLI, its build record, README, changelog, both license texts and a sample graph.
+Choose a version on [GitHub Releases](https://github.com/doiito/ascent-interpreter/releases). Download `SHA256SUMS` and the matching `.tar.gz` to an empty directory. Use `x86_64-unknown-linux-gnu` for x86-64 Linux with glibc or `aarch64-unknown-linux-musl` for ARM64 Linux. Each archive contains the CLI, its build record, README, changelog, both license texts and graph and macro examples.
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -69,6 +69,28 @@ The graph has three edges and six paths. A row limit of eight fails. In Rust use
 
 Budgets count unique rows and logical payloads across the engine, including pending rule output. Opaque custom values support row limits only. Use process limits for total memory and CPU. A failed rule discards its buffered output. Rebuild from input after errors because earlier rules can already have committed. See the [embedding guide](docs/guide/embedding.md) and [review record](docs/requirements/review.md).
 
+## Reuse rules with local macros
+
+```text
+macro step($x: ident, $y: ident) { edge($x, $y) }
+macro emit($x: expr, $y: expr) { two_hop($x, $y), mirror($y, $x) }
+emit!(x, z) <-- step!(x, y), step!(y, z);
+```
+
+Run `cargo run --release --locked --offline -- --expand-macros examples/macros.dl` to get two forward pairs and their mirrors. In Rust use `Program::from_ast_with_macros(ast)`. Calls can nest in heads, bodies and disjunctions. Pass each variable explicitly. Recursive calls, undeclared parameters, implicit captures and oversized expansions are errors. See the [syntax reference](docs/reference/syntax.md) for bounds.
+
+## WebAssembly command
+
+Download the **wasm32-wasip1** artifact from the same CI run as the Linux packages. Extract it and use Node.js 22 or 24 from that directory.
+
+```bash
+sha256sum --check SHA256SUMS
+node run-wasi.mjs ascent-interpreter.wasm --max-rows 9 examples/paths.dl
+node run-wasi.mjs ascent-interpreter.wasm --expand-macros examples/macros.dl
+```
+
+This WASI Preview 1 build runs the single-threaded interpreter. Native JIT and multiple workers are unavailable. The runner gives the module access to the input file's parent directory. Use trusted modules and a dedicated input directory. See [Node's WASI security guidance](https://nodejs.org/api/wasi.html#security). Browser bindings and tag-based publication of this module are outside this release.
+
 ## Changes in this fork
 
 - **Linux x86-64 and AArch64 JIT.** Shared validation and caching, architecture-specific machine code with dynasmrt 5.1.0, sorted intersections, indexed joins and fully bound anti-joins up to eight columns. AArch64 batches output before committing a round. x86-64 retains native projections and AVX2 paths. Invalid integer divisions and shifts skip the affected result. Short-circuiting is preserved.
@@ -85,7 +107,13 @@ Budgets count unique rows and logical payloads across the engine, including pend
 - **Opt-in aggregate semantics.** Select typed numeric results or register a trusted host aggregate using the Rust API. Indexed group scans use the smallest matching bucket. Invalid method calls in filters propagate errors instead of silently matching extra rows.
 - **Execution controls.** Configure the iteration limit per stratum and an optional elapsed-time limit per run. The timer is cooperative. Large joins, compilation and host callbacks can run past the deadline. Discard partial results on failure and reconstruct from input facts.
 
-The interpreter also supports stratified negation, disjunction, generators, lattices with `Dual`, registered custom types and optional Serde integration. See the [compatibility matrix](docs/requirements/ascent-compatibility.md) for exact coverage, aggregate type differences and deferred work. Cross-stratum parallelism, arbitrary Rust expressions, arbitrary host macros and external BYODS storage are outside the current contract.
+The interpreter also supports stratified negation, disjunction, generators, lattices with `Dual`, registered custom types and optional Serde integration. See the [compatibility matrix](docs/requirements/ascent-compatibility.md) for exact coverage, aggregate type differences and deferred work. General-purpose parallel execution of arbitrary strata, arbitrary Rust expressions, arbitrary host macros and external BYODS storage are outside the current contract.
+
+### Independent join measurements
+
+For four independent filtered joins with 8,192 left rows and 128 neighbors per key, the latest 20-sample run measured a median of 8.58 ms with one worker and 5.48 ms with four. Relative median absolute deviations were 1.5% and 6.8%. Smaller inputs and earlier runs varied more. Parallel dispatch remains opt-in.
+
+The separate paired gate on this shared host **failed**. Closure interpretation and cold JIT regressed by 41.23% and 38.19% relative to the retained reference, exceeding the 15% budget. Both cases also exceeded 10% variability. The [complete record](docs/requirements/history.md) includes the first measurements, timing breakdown and limits of the comparison.
 
 ### Skewed join measurements
 
@@ -162,6 +190,14 @@ assert!(engine.relation("size").unwrap().contains(&[Value::Usize(2)]));
 
 Each registration belongs to one engine. The callback receives a slice of scalar values for a group and returns zero or one result. Budget memory for the largest group. Use deterministic, order-independent functions and return `EvalError` on failure. Typed and custom aggregation use the interpreter for that stratum. Eligible downstream strata can still run native code. Profiling defaults to off and retains only the latest run.
 
+## Parallel evaluation across strata
+
+Use `--layer-workers 4 --profile` or `engine.set_layer_workers(4)?` for multiple independent joins. Full runs can execute adjacent non-recursive strata concurrently. Each needs one eligible two-input i32 join and at least one input of 1,024 rows or more. Shared reads are allowed. Dependencies, repeated outputs, negation, aggregates and recursive rules form barriers. Workers build private results. The engine joins all workers before committing in stratum order.
+
+The default is one worker. Counts range from 1 to 32. Cross-stratum and within-join workers never nest. JIT-enabled engines, relation budgets and incremental calls stay on their usual paths. A batch fits at most 1,048,576 input rows and 262,144 candidate rows before deduplication. On candidate overflow all private output is discarded and the engine resumes ordinary scheduling. Check `parallel_strata`, `peak_layer_workers` and `layer_capacity_fallbacks` before attributing a speedup to this feature.
+
+`cargo bench --locked --offline --bench scaling` records end-to-end evaluation times for four independent joins. It also measures compilation and finalized instruction bytes for recursive layers of 8, 32 and 128 rules. JIT profiling reports `emitted_code_bytes` on both backends. A cache hit emits zero new bytes. [The design](docs/requirements/extension-design.md) explains why per-segment caching remains a candidate.
+
 ## Choosing a join path
 
 With JIT enabled, eligible strata run as machine code first. In the interpreter, rules such as `path(x,z) <-- edge(x,y), edge(y,z);` can use a compact adjacency index. The two inputs must be binary i32 relations sharing one variable. The rule may add a fully bound membership test and signed less-than conditions. A single head projects two or three variables. Other shapes use the generic evaluator.
@@ -218,11 +254,13 @@ scripts/check.sh feature F07
 scripts/check.sh feature F08
 scripts/check.sh feature F10
 scripts/check.sh feature F12
+rustup target add wasm32-wasip1
+scripts/check.sh feature F13
 scripts/check.sh verified
 scripts/check.sh perf
 ```
 
-The parser test harnesses have their own lockfile. Run `cargo fetch --locked --manifest-path fuzz/Cargo.toml` once, then `scripts/check.sh feature F11` to verify the local dependency and compile-check both entry points offline.
+F13 requires Node.js with WASI Preview 1 support. It runs the packaged module on success and failure paths. The parser test harnesses have their own lockfile. Run `cargo fetch --locked --manifest-path fuzz/Cargo.toml` once, then `scripts/check.sh feature F11` to verify the local dependency and compile-check both entry points offline.
 
 For musl cross-checks, install the `aarch64-unknown-linux-musl` Rust target and set `ASCENT_ARM64_PREFIX` to the GCC 14.2.0 tool prefix ending in `aarch64-linux-musl`. The ARM64 functional gate runs both the JIT and interpreter suites under QEMU on an x86-64 host. It requires an emulator. Use `scripts/check-arm64-cross.sh` with no runner for compilation and linting only.
 

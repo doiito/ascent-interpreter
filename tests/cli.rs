@@ -195,3 +195,29 @@ fn repl_restores_last_accepted_program_after_limit_error() {
     assert!(stdout.contains("(1)"));
     assert!(!stdout.contains("(2)") && !stderr.contains("a(2);"));
 }
+
+#[test]
+fn explicit_extensions_control_cli_and_repl() {
+    let args = [
+        "--layer-workers",
+        "2",
+        "--profile",
+        "--expand-macros",
+        "examples/macros.dl",
+    ];
+    let run = cli(&args, "");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("mirror (2 tuples)"));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("parallel_strata=0"));
+    let run = cli(
+        &["--expand-macros"],
+        "relation a(i32);\nmacro m($x: expr) { a($x) }\nm!(5);\n:query a(_)\n:quit\n",
+    );
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("(5)"));
+    for value in ["0", "33", "-1", "x"] {
+        let run = cli(&["--layer-workers", value, "examples/paths.dl"], "");
+        assert_eq!(run.status.code(), Some(2));
+        assert!(run.stdout.is_empty());
+    }
+}

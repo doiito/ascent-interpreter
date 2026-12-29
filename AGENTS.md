@@ -32,3 +32,9 @@
 - 先运行 `scripts/check.sh feature FNN` 对应的专项，再运行 `scripts/check.sh local`、`scripts/check.sh verified` 和 `scripts/check.sh feature F06`。内存检查使用 `ASCENT_ASAN_LEAKS=1 scripts/check-asan.sh`。文档变更从 `docs` 目录运行 `bun run build`，并核验正文链接和命令示例。
 - 使用非交互 Git 命令，只暂存本次变更。提交前检查 `git diff --cached --check` 和实际补丁，保留已有的未暂存改动。使用仓库门禁检查格式和质量，避免自动重写或暂存整份工作区。
 - 发布改动按[发布与恢复](docs/requirements/release-automation.md)执行。推送 master、向 master 提交 PR 和手动 CI 都会自动组装 `release-assets`。从运行摘要下载，核对提交和 SHA-256。手动 Release 演练也只构建和校验附件。推送版本标签会触发公开发布，只有明确要求发版时才操作。
+
+## 扩展功能验收
+
+- 变更规则宏时同时检查默认拒绝和显式展开，覆盖头、体、注册片段、词法参数、析取乘积与递归上限。新增种子放入 `fuzz/seeds`，通过 F11 核对两个入口。
+- 跨层调度与层内分区分别计数。只允许独立读写集合同时执行，不嵌套线程。用 `cargo bench --locked --offline --bench scaling` 同时观察大层机器码字节、缓存和完整求值耗时。读取紧凑输出前调用 `materialize()`。
+- 安装 `rustup target add wasm32-wasip1` 并准备支持 WASI Preview 1 的 Node.js。运行 `scripts/check.sh feature F13` 复查扩展和模块的实际输出。CI 的 `wasm32-wasip1` 附件独立于 Linux 发布包。

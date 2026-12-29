@@ -495,7 +495,13 @@ fn check_body_macros(item: &BodyItemNode) -> Result<(), String> {
 }
 
 impl Program {
-    /// Lower an AST program to IR. Rule macros are parser-only syntax.
+    /// Expand bounded, explicit-parameter rule templates before normal lowering.
+    /// Expansion errors reject the entire program.
+    pub fn from_ast_with_macros(ast: AscentProgram) -> Result<Self, String> {
+        Self::from_ast(crate::syntax::expand::expand(ast)?)
+    }
+
+    /// Lower an AST program to IR with rule macros disabled.
     /// Reject the entire program if a definition or invocation is present.
     pub fn from_ast(ast: AscentProgram) -> Result<Self, String> {
         for rule in &ast.rules {

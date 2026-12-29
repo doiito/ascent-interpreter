@@ -14,6 +14,10 @@ pub(super) struct Code {
 }
 
 impl Code {
+    pub(super) fn code_len(&self) -> usize {
+        self.buffer.len()
+    }
+
     pub fn run(&self, frame: &mut Frame<'_>) {
         // SAFETY: the buffer owns a finalized AAPCS64 function at offset zero.
         // The caller keeps all scan data and bindings alive until the function returns.

@@ -591,9 +591,9 @@ pub struct MacroDefParam {
 #[derive(Parse, Clone)]
 pub enum MacroParamKind {
     #[peek(kw::ident, name = "ident")]
-    Expr(Ident),
-    #[peek(kw::expr, name = "expr")]
     Ident(Ident),
+    #[peek(kw::expr, name = "expr")]
+    Expr(Ident),
 }
 
 /// Macro definition: `macro name($param: kind) { body }`
@@ -621,7 +621,7 @@ impl std::fmt::Debug for MacroDefNode {
 }
 
 /// A complete Ascent program.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AscentProgram {
     pub attributes: Vec<syn::Attribute>,
     pub signatures: Option<Signatures>,

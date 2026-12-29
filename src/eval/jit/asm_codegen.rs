@@ -104,8 +104,14 @@ pub(crate) type AsmRuleRef<'a> = (
 
 /// A compiled stratum function produced by the asm backend.
 pub struct AsmStratum {
-    _buffer: dynasmrt::ExecutableBuffer,
+    buffer: dynasmrt::ExecutableBuffer,
     pub fn_ptr: StratumStage4Fn,
+}
+
+impl AsmStratum {
+    pub(crate) fn code_len(&self) -> usize {
+        self.buffer.len()
+    }
 }
 
 // ─── Stack slot constants ─────────────────────────────────────────────────
@@ -2099,10 +2105,7 @@ fn codegen_stratum_asm_inner(
         .map_err(|_| "asm finalize: reloc error".to_string())?;
     // SAFETY: fn_start names the finalized System V entry. The returned AsmStratum retains its executable mapping.
     let fn_ptr: StratumStage4Fn = unsafe { std::mem::transmute(buffer.ptr(fn_start)) };
-    Ok(AsmStratum {
-        _buffer: buffer,
-        fn_ptr,
-    })
+    Ok(AsmStratum { buffer, fn_ptr })
 }
 
 /// Old (non-native) entry point: uses `packed_count`/`packed_data_ptr`/`packed_recent_ptr`

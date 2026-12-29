@@ -60,3 +60,8 @@ required-features = ["jit-asm"]
 [[bench]]
 name = "joins"
 harness = false
+
+[[bench]]
+name = "scaling"
+harness = false
+required-features = ["jit-asm"]

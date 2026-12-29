@@ -38,6 +38,8 @@ pub struct JitEngagementStats {
     pub compiled_strata: usize,
     /// Executable buffers added to the compiler in this run.
     pub emitted_buffers: usize,
+    /// Finalized instruction bytes emitted during this run, excluding page slack.
+    pub emitted_code_bytes: usize,
     /// Available when engine profiling is enabled.
     pub timings: Option<JitTimings>,
     /// Executed strata whose code was reused from a previous compilation.

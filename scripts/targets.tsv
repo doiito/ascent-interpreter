@@ -1,8 +1,9 @@
 ascent_compat 28 28
 ascent_v081 9 9
-cli 8 8
+cli 9 9
 comparison 36 21
 engine 53 46
+extensions 9 9
 fuzz_pipeline 20 20
 incremental 16 16
 internal 58 36

@@ -14,7 +14,7 @@ compilers=(gcc-14 g++-14)
 rust=(--profile minimal)
 toolchain=1.98.1
 case "$mode" in
-    native) rust+=(--component rustfmt,clippy) ;;
+    native) rust+=(--target wasm32-wasip1 --component rustfmt,clippy) ;;
     arm64)
         rust+=(--target aarch64-unknown-linux-musl --component clippy)
         packages+=(qemu-user-static gcc-14-aarch64-linux-gnu g++-14-aarch64-linux-gnu)

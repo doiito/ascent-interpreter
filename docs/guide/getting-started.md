@@ -42,6 +42,17 @@ ascent-interpreter --checked-arithmetic --max-rows 9 --max-bytes 4096 examples/p
 
 Three edges and six paths fit. Lowering the row limit to eight fails with a diagnostic on stderr. These optional limits apply across relations. The byte limit covers logical payloads only. Checked integer overflow stops evaluation. These options select interpreted execution. A failed REPL addition restores the last accepted source.
 
+## WASI and optional runtime features
+
+Install the Rust target with `rustup target add wasm32-wasip1`. With Node 22 or 24, run the following from the checkout root.
+
+```bash
+scripts/check.sh feature F13
+node target/wasi/run-wasi.mjs target/wasi/ascent-interpreter.wasm --expand-macros examples/macros.dl
+```
+
+The runner maps the directory containing the last argument to `/input`. Use a dedicated input directory and run trusted modules only. WASI runs one interpreter thread. On Linux, use `ascent-interpreter --expand-macros examples/macros.dl` or start the REPL with the same flag. Use `--layer-workers 4 --profile` on independent joins and inspect `parallel_strata` for actual use.
+
 ## REPL Commands
 
 | Command | Alias | Description |

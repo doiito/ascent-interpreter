@@ -57,6 +57,14 @@ jobs:
           cargo test --locked --offline
           cargo test --locked --offline --features field-access
           cargo test --locked --offline --features method-registry
+      - name: Execute the single-threaded WASI CLI
+        run: scripts/check-wasi.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm32-wasip1
+          path: target/wasi/
+          if-no-files-found: error
+          overwrite: true
       - name: Measure native performance
         run: python3 -B scripts/performance.py
       - name: Package and smoke test the default release binary
@@ -130,7 +138,7 @@ jobs:
           set -euo pipefail
           mkdir -p target
           cargo +nightly test --no-fail-fast --locked --offline --target x86_64-unknown-linux-gnu --all-features \
-            --test review --test internal --test jit --test production --test ascent_v081 --test optimization --test runtime -- --test-threads=1 2>&1 | tee target/check-asan.log
+            --test extensions --test review --test internal --test jit --test production --test ascent_v081 --test optimization --test runtime -- --test-threads=1 2>&1 | tee target/check-asan.log
           python3 -B scripts/guard.py asan target/check-asan.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

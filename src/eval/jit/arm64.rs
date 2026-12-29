@@ -78,7 +78,10 @@ pub(crate) fn run(
         });
         match result {
             Ok(((code, hit), groups)) => {
-                stats.emitted_buffers += usize::from(!hit);
+                if !hit {
+                    stats.emitted_buffers += 1;
+                    stats.emitted_code_bytes += code.code_len();
+                }
                 stats.executed(hit);
                 (code, groups)
             }

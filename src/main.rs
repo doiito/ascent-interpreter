@@ -20,8 +20,10 @@ With no file, start an interactive REPL.
   --jit                 Enable native compilation for eligible strata
   --jit-stats           Enable JIT and print execution statistics to stderr
   --profile             Print per-stratum and interpreted rule timings to stderr
+  --layer-workers N     Run independent interpreted joins across strata (1 to 32)
   --join-workers N      Use 1 to 32 workers for eligible interpreted joins (default 1)
   --no-compact-joins    Use the generic interpreter for binary joins
+  --expand-macros       Expand bounded program-local rule templates
   --checked-arithmetic  Return an error on integer overflow (default wraps)
   --max-rows N          Limit total live relation rows
   --max-bytes N         Limit logical tuple payload bytes across all relations
@@ -35,8 +37,10 @@ struct Options {
     stats: bool,
     profile: bool,
     workers: Option<usize>,
+    layer_workers: Option<usize>,
     generic_joins: bool,
     checked_arithmetic: bool,
+    expand_macros: bool,
     max_rows: Option<usize>,
     max_bytes: Option<usize>,
     limit: Option<usize>,
@@ -44,6 +48,14 @@ struct Options {
 }
 
 impl Options {
+    fn lower(&self, ast: AscentProgram) -> Result<Program, String> {
+        if self.expand_macros {
+            Program::from_ast_with_macros(ast)
+        } else {
+            Program::from_ast(ast)
+        }
+    }
+
     fn run(&self, engine: &mut Engine) -> Result<(), ascent_interpreter::eval::EvalError> {
         #[cfg(all(
             feature = "jit-asm",
@@ -58,6 +70,7 @@ impl Options {
         engine.set_relation_limits(self.max_rows, self.max_bytes)?;
         engine.set_timeout(self.timeout);
         engine.set_checked_arithmetic(self.checked_arithmetic);
+        engine.set_layer_workers(self.layer_workers.unwrap_or(1))?;
         engine.set_join_workers(self.workers.unwrap_or(1))?;
         engine.set_compact_joins(!self.generic_joins);
         engine.set_profiling(self.profile);
@@ -70,6 +83,13 @@ impl Options {
                 profile.reused_plan
             );
             let joins = engine.join_stats();
+            eprintln!(
+                "  layer_batches={} parallel_strata={} peak_layer_workers={} layer_capacity_fallbacks={}",
+                joins.layer_batches,
+                joins.parallel_strata,
+                joins.peak_layer_workers,
+                joins.layer_capacity_fallbacks
+            );
             eprintln!(
                 "  compact_joins={} parallel_joins={} peak_workers={} sparse_indices={} capacity_fallbacks={}",
                 joins.evaluations,
@@ -137,8 +157,9 @@ impl Options {
             );
             if let Some(times) = stats.timings {
                 eprintln!(
-                    "  emitted_buffers={} prepare_ns={} setup_ns={} execute_ns={}",
+                    "  emitted_buffers={} emitted_code_bytes={} prepare_ns={} setup_ns={} execute_ns={}",
                     stats.emitted_buffers,
+                    stats.emitted_code_bytes,
                     times.prepare.as_nanos(),
                     times.setup.as_nanos(),
                     times.execute.as_nanos()
@@ -190,11 +211,22 @@ fn main() {
                     opts.generic_joins = true;
                     continue;
                 }
-                "--join-workers" => {
+                "--join-workers" | "--layer-workers" => {
                     let Some(count @ 1..=32) = args.next().and_then(|n| n.parse().ok()) else {
-                        usage_error("--join-workers requires a value from 1 to 32");
+                        usage_error(&format!("{arg} requires a value from 1 to 32"));
                     };
-                    opts.workers = Some(count);
+                    if cfg!(target_family = "wasm") && count > 1 {
+                        usage_error("WASI requires a single worker");
+                    }
+                    if arg == "--layer-workers" {
+                        opts.layer_workers = Some(count);
+                    } else {
+                        opts.workers = Some(count);
+                    }
+                    continue;
+                }
+                "--expand-macros" => {
+                    opts.expand_macros = true;
                     continue;
                 }
                 "--checked-arithmetic" => {
@@ -265,15 +297,17 @@ fn eval_source(
 ) -> Result<Engine, ascent_interpreter::eval::EvalError> {
     let ast: AscentProgram = syn::parse_str(source)
         .map_err(|e| ascent_interpreter::eval::EvalError::Parse(e.to_string()))?;
-    let program = Program::from_ast(ast).map_err(ascent_interpreter::eval::EvalError::Lowering)?;
+    let program = opts
+        .lower(ast)
+        .map_err(ascent_interpreter::eval::EvalError::Lowering)?;
     let mut engine = Engine::new(program);
     opts.run(&mut engine)?;
     Ok(engine)
 }
 
-fn try_parse_program(source: &str) -> Result<Program, String> {
+fn try_parse_program(source: &str, opts: &Options) -> Result<Program, String> {
     let ast: AscentProgram = syn::parse_str(source).map_err(|e| e.to_string())?;
-    Program::from_ast(ast)
+    opts.lower(ast)
 }
 
 fn repl(opts: &Options) {
@@ -380,7 +414,7 @@ fn repl(opts: &Options) {
                         source.truncate(pos);
                         // Verify the remaining source still parses
                         if !source.trim().is_empty() {
-                            match try_parse_program(&source) {
+                            match try_parse_program(&source, opts) {
                                 Ok(prog) => {
                                     // Destructive: rebuild from scratch
                                     let mut eng = Engine::new(prog);
@@ -438,7 +472,7 @@ fn repl(opts: &Options) {
                             if source.trim().is_empty() {
                                 engine = None;
                             } else {
-                                match try_parse_program(&source) {
+                                match try_parse_program(&source, opts) {
                                     Ok(prog) => {
                                         let mut eng = Engine::new(prog);
                                         if let Err(e) = opts.run(&mut eng) {
@@ -486,7 +520,7 @@ fn repl(opts: &Options) {
         };
         line_buf.clear();
 
-        match try_parse_program(&candidate) {
+        match try_parse_program(&candidate, opts) {
             Ok(program) => {
                 let run_result = match engine.as_mut() {
                     Some(eng) => eng.update_program(program).and_then(|()| opts.run(eng)),

@@ -208,6 +208,12 @@ All workers and delta variants of the current rule evaluation share the same lim
 
 With profiling enabled, `engine.jit_stats().timings` reports elapsed time in preparation, setup and execution for JIT-enabled builds. The number of new executable buffers is available as `emitted_buffers` even when profiling is disabled.
 
+### Scheduling independent strata
+
+`engine.set_layer_workers(n)?` allows 1 to 32 workers. The default is one. A full interpreted evaluation can run adjacent, non-recursive, single-rule joins with two i32 inputs in parallel. At least one input must contain 1,024 rows. Shared inputs are read-only. The entire batch has at most 1,048,576 input rows counted per use and 262,144 output candidates. Exceeding the output cap discards all private buffers and returns to ordinary scheduling. Worker failures return `JoinWorker`. A timeout before commit discards the batch.
+
+Join workers never run inside layer workers. JIT-enabled engines, incremental runs, disabled compact joins and relation budgets bypass cross-stratum dispatch. The last run's `join_stats()` includes `layer_batches`, `parallel_strata`, `peak_layer_workers` and `layer_capacity_fallbacks`. Parallel rule timings overlap and exclude ordered commit time. Measure `run()` to compare end-to-end costs.
+
 ### Incremental updates and recursive joins
 
 Report added inputs with `engine.run_incremental(&["edge"], &[])?` and removed inputs with `engine.run_incremental(&[], &["edge"])?`. Include all changed inputs that feed a common branch. The engine preserves new rows across multiple writers of the same output. An unrelated input can wait for its own batch. Use separate relations for external input and derived rows.
@@ -337,6 +343,10 @@ match result {
     Err(e) => eprintln!("parse error: {e}"),
 }
 ```
+
+### Rule macros
+
+Use `Program::from_ast_with_macros(ast)` to accept [bounded local templates](../reference/syntax.md#program-local-macros). Registered fragments participate in the same namespace. Both lowering functions consume the AST. Clone it if you need both. `MacroParamKind::Ident` and `MacroParamKind::Expr` correspond to their written names. Inspect the option returned by `HeadItemNode::clause()` before reading a parsed head.
 
 ### Lowering errors
 

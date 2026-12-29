@@ -1,0 +1,4 @@
+relation a(i32);
+macro m($x: ident) { n!($x) }
+macro n($x: ident) { m!($x) }
+a(x) <-- m!(x);

@@ -999,8 +999,17 @@ impl Engine {
 
         self.var_count = self.var_interner.len();
 
-        for (scc_idx, indices) in strat.sccs.iter().enumerate() {
-            self.execute_layer(&strat.compiled, scc_idx, indices, None)?;
+        let mut key = 0;
+        while key < strat.sccs.len() {
+            if self.joins.layer_workers > 1 {
+                let completed = self.run_layers(&strat, key)?;
+                if completed != 0 {
+                    key += completed;
+                    continue;
+                }
+            }
+            self.execute_layer(&strat.compiled, key, &strat.sccs[key], None)?;
+            key += 1;
         }
 
         self.timer.check()?;

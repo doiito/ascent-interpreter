@@ -8,6 +8,8 @@
 
 使用 Linux x86-64 或 AArch64、Rust 与 Cargo 1.98.1、edition 2024、resolver 3、GCC 和 G++ 14.2.0、Python 3.11 及以上。每工作树独立 target，编译并发为 2，持久盘临时目录至少留 20 GiB。原生工具链从 PATH 或 `ASCENT_GCC_BIN` 确定。交叉工具链从 `ASCENT_ARM64_PREFIX` 或 PATH 确定，要求 GCC 与 G++ 14.2.0，目标为 aarch64-linux-musl。
 
+F13 先执行 `rustup target add wasm32-wasip1` 并安装支持 Preview 1 的 Node.js。交付模块关闭默认特性，在 Node 执行九个正反例。CI 默认执行相同检查。
+
 首次准备依赖运行 `cargo fetch --locked`。F11 另运行 `cargo fetch --locked --manifest-path fuzz/Cargo.toml` 准备独立工程缓存。正式检查使用锁文件及本地缓存。交叉构建另需 Rust 的 `aarch64-unknown-linux-musl` 目标。GitHub 托管 CI 检查原生和交叉 GCC 与 G++ 14.2.0，使用 Ubuntu 的 AArch64 交叉驱动与 Rust 自带的 musl 启动文件、静态库，在 QEMU 上测试 ARM64。工作树交叉门禁使用专用 musl 工具链。本轮 ARM64 验收以 QEMU 的功能结果为限。
 
 | 命令 | 拒绝条件 |
@@ -25,13 +27,14 @@
 | `scripts/check.sh feature F10` | 定额误拒、倾斜时漏行或乱序、借用已失效的输入、原生接管与解释回退计数不符 |
 | `scripts/check.sh feature F11` | 独立解析测试工程的本地依赖或版本与主包不符、两个入口无法锁定离线检查 |
 | `scripts/check.sh feature F12` | [外部评审](review.md)中的宏错误、列类型、溢出、配额、清单、许可与底层审计回归 |
+| `scripts/check.sh feature F13` | [扩展方案](extension-design.md)中的跨层并行、宏展开、大层代码量和 WASI 实包执行任一缺失或失败 |
 | `scripts/check.sh verified` | local 未通过，或默认发布构建、全功能 Release 测试、严格 Rust 文档构建失败 |
 | `scripts/check-arm64-cross.sh` | ARM64 musl 编译或 Clippy 失败。指定 `ASCENT_ARM64_RUNNER` 后还要求两个模式的集成测试全过 |
-| `scripts/check-asan.sh` | 诊断构建检测到越界、释放后访问、泄漏、进程异常退出或七套测试清单不符 |
+| `scripts/check-asan.sh` | 诊断构建检测到越界、释放后访问、泄漏、进程异常退出或八套测试清单不符 |
 | `scripts/check.sh perf` | 缺少新样本、值非法、热 JIT 中位数不低于解释器、提供基线时任一受控项超过预算 |
 | `scripts/check.sh production` | 未指定逻辑 CPU 或审核基线或本机 verified、含泄漏检查的 ASan、同核空闲检查、基线对比任一失败 |
 
-F01 至 F03 的专项命令用于定位，不能替代全量清单。实际执行数量来自测试进程摘要。F04 至 F08、F10 和 F12 还校验具体函数名与测试进程输出。全功能要求原生计时器用例，纯解释器构建保留同套件中的其他测试。仅 F05-05 尚处于候选阶段，只检查跟踪完整性。
+F01 至 F03 的专项命令用于定位，不能替代全量清单。实际执行数量来自测试进程摘要。F04 至 F08、F10、F12 和 F13 还校验具体函数名与测试进程输出。全功能要求原生计时器用例，纯解释器构建保留同套件中的其他测试。仅 F05-05 尚处于候选阶段，只检查跟踪完整性。
 
 ## 性能与资源
 
@@ -50,7 +53,7 @@ F07-05 要求测量脚本在目标目录所在文件系统写完临时文件再�
 
 技术比较可用 `--reference-binary` 指向可信旧版的独立 Criterion 可执行文件，逐项先跑旧版再跑候选。每次测量在 `target/measurements` 的独立目录保存原始文件与逐项报告。对每个样本先用耗时除以迭代数，再计算中位绝对偏差与中位数的比值及最近秩 P95。P95 描述样本均值的分布，不能当作单请求尾延迟。调度数据包括每个子进程的墙钟、CPU 时间及非自愿上下文切换次数。严格比较拒绝旧版缺失分布或采样配置的报告。失败后只写带时间戳的失败报告，禁止自动重试选取最佳成绩。
 
-诊断版对 internal、jit、production、ascent_v081、runtime、optimization 和 review 七套测试核验实际执行清单，在独立目录保留带时间戳的日志。使用单独的 Rust nightly 和 target 目录，不交付其二进制。设置 `ASCENT_ASAN_LEAKS=0` 只供定位，production 强制启用泄漏检查。ASan 无法给动态生成的每条汇编指令插桩，须搭配原生差分测试和进程异常检查。
+诊断版对 internal、jit、production、ascent_v081、runtime、optimization、review 和 extensions 八套测试核验实际执行清单，在独立目录保留带时间戳的日志。使用单独的 Rust nightly 和 target 目录，不交付其二进制。设置 `ASCENT_ASAN_LEAKS=0` 只供定位，production 强制启用泄漏检查。ASan 无法给动态生成的每条汇编指令插桩，须搭配原生差分测试和进程异常检查。
 
 ## GitHub 版本交付
 

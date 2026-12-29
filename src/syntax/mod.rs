@@ -23,6 +23,7 @@
 
 mod ast;
 pub mod desugar;
+pub(crate) mod expand;
 mod syn_utils;
 mod utils;
 

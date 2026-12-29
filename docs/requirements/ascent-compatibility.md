@@ -37,7 +37,7 @@
 | --- | --- | --- | --- | --- |
 | F05-01 | 强类型聚合与显式注册 | 部分 | typed_aggregates_match_reference_and_keep_legacy_behavior | 逐项对照 count、mean 和整数 sum，宿主回调限单输入、零或一项输出 |
 | F05-02 | 层与规则统计 | 部分 | profiles_reset_and_record_real_interpreter_work | 对应 measure_rule_times 和 scc_times_summary 的诊断需求，合并 JIT 只计层 |
-| F05-03 | 并行等值连接 | 部分 | parallel_join_preserves_order_and_limits | 可分区的规则体使用 1 至 32 个线程，通用 Rust 并行宏及跨层调度未实现 |
+| F05-03 | 并行等值连接 | 部分 | parallel_join_preserves_order_and_limits | 可分区的规则体使用 1 至 32 个线程，跨层调度另见 F13-02，通用 Rust 并行宏未实现 |
 | F05-04 | 专用关系存储 | 部分 | sparse_keys_reverse_columns_and_retractions | 规则内临时二元 i32 邻接索引，暂不开放 BYODS 存储 ABI |
 | F05-06 | 方法与表达式过滤 | 部分 | unknown_method_is_not_an_aggregate_wildcard | 未注册方法返回错误，启用 method-registry 后支持宿主方法，任意 Rust 模式仍未覆盖 |
 | F05-07 | 未绑定聚合输入诊断 | 已验证 | missing_aggregate_column_is_rejected_before_writes | 直接列缺失时提前拒绝，外层绑定也不能代替缺失列，覆盖两种模式 |
@@ -76,6 +76,10 @@
 | F12-07 | 当前验收数量 | 已验证 | test_readme_counts_follow_inventory | 各配置输出由 check_output 另行核对 |
 | F12-08 | 显式溢出检查 | 已验证 | checked_arithmetic_fails_in_compiled_and_nested_expressions | 默认保留回绕，检查模式走解释器 |
 | F12-09 | 引擎总量 | 已验证 | row_limit_is_global_and_releases_retractions | 逻辑数据预算，不含索引及进程其他内存 |
+| F13-01 | WASI 命令模块 | 部分 | test_wasi_gate_checks_status_and_both_streams | F13 还在 Node 实际执行 WASI，浏览器绑定未实现 |
+| F13-02 | 跨层并行 | 部分 | parallel_strata_preserve_order_and_share_read_only_inputs | 仅全量、相邻独立、非递归且恰含两个正向输入的紧凑连接层 |
+| F13-03 | 程序内宏展开 | 部分 | nested_macro_heads_and_bodies_reach_native_execution | 显式参数，限额展开，禁止隐式捕获与过程宏 |
+| F13-04 | 大层基准与缓存隔离 | 已验证 | large_recursive_layer_isolates_changes_and_rejects_zero_capacity | 单入口冷编译、热复用、同层变更、整层回退及代码字节 |
 
 ## F05 候选需求与升级条件
 
@@ -85,6 +89,6 @@
 | --- | --- | --- | --- | --- |
 | F05-05 | P2 | 评估 segment-codegen 对应的大层拆分与分段缓存 | 大规则集无语义漂移，预算不足时完整回退 | 生成代码体积、冷启动与缓存隔离基准 |
 
-`ascent!` 与 `ascent_run!` 生成 Rust 类型或表达式，`struct` 泛型、任意 Rust 函数、过程宏及 WASM 绑定属于宿主集成。解析属性不保证其代码生成语义生效。当前共享编译器支持多引擎并发，单次求值仍按层执行，层内部分整数连接可以按规则分区。生产环境不应将此库作为隔离不受信程序的沙箱。
+`ascent!` 与 `ascent_run!` 生成 Rust 类型或表达式，`struct` 泛型、任意 Rust 函数、过程宏及 WASM 绑定属于宿主集成。解析属性不保证其代码生成语义生效。当前共享编译器支持多引擎并发，全量调用可显式并行处理相邻的独立连接层，层内也可分区，两者不嵌套。生产环境不应将此库作为隔离不受信程序的沙箱。
 
 升级参考版本时须核实发布说明和包来源，同步 dev-dependency、锁文件、门禁版本和本表。重新运行 F04、全量、交叉、内存与性能检查，记录语义差异并复核发布决策。

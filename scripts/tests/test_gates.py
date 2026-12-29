@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guard
 import performance
+import wasi
 
 
 class GateTests(unittest.TestCase):
@@ -88,6 +89,33 @@ class GateTests(unittest.TestCase):
                             "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;")
             with self.assertRaises(SystemExit):
                 guard.check_output({"engine": (1, 1)}, path, False, {("engine", "expected")})
+
+    def test_wasi_gate_checks_status_and_both_streams(self):
+        result = subprocess.CompletedProcess([], 1, "", "integer overflow")
+        wasi.verify(result, 1, "", "overflow")
+        for status, output, diagnostic in [(0, "", "overflow"), (1, "data", "overflow"),
+                                            (1, "", "missing"), (1, "", "")]:
+            with self.assertRaises(SystemExit):
+                wasi.verify(result, status, output, diagnostic)
+        ci = Path(".github/workflows/ci.yml").read_text()
+        self.assertIn("scripts/check-wasi.sh", ci)
+        self.assertIn("name: wasm32-wasip1", ci)
+        self.assertIn("--no-default-features", Path("scripts/check-wasi.sh").read_text())
+
+    def test_wasi_inventory_rejects_extras_and_missing_licenses(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            (directory / "examples").mkdir()
+            for file in ["BUILD.json", "ascent-interpreter.wasm", "run-wasi.mjs", "README.md",
+                         "LICENSE-APACHE", "examples/paths.dl", "examples/macros.dl"]:
+                (directory / file).touch()
+            with self.assertRaises(SystemExit):
+                wasi.inventory(directory)
+            (directory / "LICENSE-MIT").touch()
+            self.assertEqual(len(wasi.inventory(directory)), 8)
+            (directory / "stale").touch()
+            with self.assertRaises(SystemExit):
+                wasi.inventory(directory)
 
     def test_documented_unsafe_policy(self):
         source = Path("src/lib.rs").read_text()

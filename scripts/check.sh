@@ -99,7 +99,15 @@ case ${1:-local} in
                 test_matrix F12-minimal --no-default-features "${suite[@]}"
                 exit 0
                 ;;
-            *) echo "expected F01 through F12" >&2; exit 2 ;;
+            F13)
+                python3 -B scripts/guard.py
+                python3 -B -m unittest discover -s scripts/tests
+                suite=(--test extensions --test cli --test review --test optimization --test incremental)
+                test_matrix F13-full --all-features "${suite[@]}"
+                test_matrix F13-minimal --no-default-features "${suite[@]}"
+                exec scripts/check-wasi.sh
+                ;;
+            *) echo "expected F01 through F13" >&2; exit 2 ;;
         esac
         cargo test --locked --offline --all-features "${suite[@]}"
         ;;
@@ -120,5 +128,5 @@ case ${1:-local} in
         ASCENT_ASAN_LEAKS=1 scripts/check-asan.sh
         "$0" perf --require-stable --require-quiet --cpu "$ASCENT_PERF_CPU" --baseline "$ASCENT_PERF_BASELINE"
         ;;
-    *) echo "usage: $0 local | feature F01..F12 | verified | perf [--baseline FILE] | production" >&2; exit 2 ;;
+    *) echo "usage: $0 local | feature F01..F13 | verified | perf [--baseline FILE] | production" >&2; exit 2 ;;
 esac

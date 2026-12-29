@@ -286,3 +286,11 @@ The candidate budget applies across the whole rule evaluation. A pass that fits 
 The first nonempty incremental batch builds a reverse index of readers and writers for each relation. Retractions and nonmonotone inputs invalidate consumers. Clearing a shared output also schedules its other producers. The engine processes the affected layers in topological order and republishes each output's complete new range after every writer. A full rescan of one branch preserves pending inputs in independent branches.
 
 For single-rule recursive joins the engine can retain the full left snapshot or the right adjacency index across iterations within the layer. Recent rows always have a separate view. The generic evaluator builds any deferred recent-column index before a fallback probe. The AArch64 callback advances each written relation once, after all staged writes have committed.
+
+## Execution boundaries
+
+Local templates expand in `src/syntax/expand.rs` before the common lowering pipeline. The engine validates rule arities once per plan. Checked arithmetic and relation budgets reject native execution before a cache lookup. Logical row and byte controls live in `src/eval/limits.rs`. WASI Preview 1 uses the same interpreter with a single worker.
+
+During full interpreted runs, `src/eval/binary_join/layers.rs` can group adjacent independent non-recursive join strata. The planner uses each SCC's entire read and write sets. It stops at the first barrier. Only immutable pairs, a join shape, a timer and a shared output counter cross the thread boundary. Each worker owns its adjacency index and candidate rows. The caller joins all tasks and commits completed work in the original order. See [embedding controls](../guide/embedding.md#scheduling-independent-strata).
+
+JIT counters distinguish emitted buffers and the number of bytes finalized in those buffers. This excludes page slack and runtime contexts. Each accepted SCC still runs through one entry. A future segmented cache would need a shared iteration barrier and atomic admission across segments.

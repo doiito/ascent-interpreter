@@ -14,6 +14,8 @@ gh run download RUN_ID --repo doiito/ascent-interpreter --name release-assets --
 
 将 RUN_ID 换为目标提交的运行编号，使用空目录接收。每个成功运行独立保存附件，过期时间取决于仓库设置。相同清单版本可能对应多个提交，用各包的 `BUILD.json` 与运行页 SHA 核对。PR 构建对应被测试的合并提交。两个 `package-*` 附件用于传递单个平台的归档，完整交付取 `release-assets`。普通 CI 不创建 Git 标签或公开版本。
 
+CI 在原生检查作业内还会生成独立的 `wasm32-wasip1` 附件，包含 WASI 命令模块、Node 运行器、两份示例、README、两份许可、BUILD.json 和 SHA256SUMS。下载后运行 `sha256sum --check SHA256SUMS` 及 `node run-wasi.mjs ascent-interpreter.wasm --expand-macros examples/macros.dl`。两条正向结果为 (1,3) 和 (2,4)。该附件单独保存，Linux 发布清单和标签发布流程保持不变。
+
 ## 维护者操作
 
 1. 修改 `Cargo.toml` 中的版本，按相同版本更新 `Cargo.lock` 和 `fuzz/Cargo.lock` 的本包条目，运行 `scripts/check.sh feature F11` 核对独立工程。核对 `cargo metadata --locked --offline --no-deps --format-version 1`，将本次变更从 `CHANGELOG.md` 的 Unreleased 移到对应版本，复核 README 和兼容性记录。合入目标提交后再演练。
@@ -40,7 +42,7 @@ test -z "$(git status --porcelain)" &&
 
 从同一发布页将目标架构压缩包与 `SHA256SUMS` 保存到空目录。x86-64 包面向 Linux GNU 环境，按 Ubuntu 24.04 构建，旧版 glibc 需另行验证。ARM64 包面向 Linux musl。只下载其中一个包时可运行 README 的单包命令。下载两包后务必在同一目录执行 `sha256sum --check SHA256SUMS`，要求两项均为 OK。校验和用于核对文件完整性，另需核对发布来源与标签。
 
-每个 Linux 归档含独立目录和七个文件，包括 LICENSE-MIT 和 LICENSE-APACHE。核对 `BUILD.json` 的 commit、target、tag 和 binary_sha256，运行解压目录中的 `./ascent-interpreter --jit-stats --profile examples/paths.dl` 应输出 3 条边、6 条可达路径，报告两层机器码接管和零次回退。也可查看随附的 README 和变更日志。
+每个 Linux 归档含独立目录和八个文件，包括 LICENSE-MIT、LICENSE-APACHE 以及 paths.dl 和 macros.dl 两份示例。核对 `BUILD.json` 的 commit、target、tag 和 binary_sha256，运行解压目录中的 `./ascent-interpreter --jit-stats --profile examples/paths.dl` 应输出 3 条边、6 条可达路径，报告两层机器码接管和零次回退。也可查看随附的 README 和变更日志。
 
 ## DESIGN
 

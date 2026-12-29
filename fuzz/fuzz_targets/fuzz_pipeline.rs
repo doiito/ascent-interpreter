@@ -14,7 +14,8 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(input) = std::str::from_utf8(data) {
         // If parsing succeeds, lowering must not panic
         if let Ok(ast) = syn::parse_str::<AscentProgram>(input) {
-            let _ = Program::from_ast(ast);
+            let _ = Program::from_ast(ast.clone());
+            let _ = Program::from_ast_with_macros(ast);
         }
     }
 });

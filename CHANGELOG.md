@@ -4,6 +4,11 @@
 
 ### Added
 
+- A single-threaded WASI Preview 1 command module with a Node runner, CI artifact and end-to-end checks.
+- Opt-in local rule macros with explicit parameters, bounded expansion and CLI, REPL and library support.
+- Opt-in evaluation across independent join strata, ordered commits, shared candidate bounds and scheduling counters.
+- Emitted code byte counts and a benchmark for large recursive strata and independent joins.
+
 - Optional checked arithmetic and engine-wide row and logical byte limits for CLI and Rust callers.
 - Both license texts in each Linux package and automatic checks against the test inventory.
 
@@ -46,6 +51,8 @@
 - Unknown aggregators, unbound aggregate inputs and malformed percentile parameters now fail during engine compilation.
 
 ### Fixed
+
+- Parse `ident` and `expr` macro parameters into their corresponding AST variants.
 
 - Reject unresolved macros during lowering, including nested body calls and mixed heads. Restore the last accepted REPL input after a failed edit.
 
