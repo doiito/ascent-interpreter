@@ -1,0 +1,15 @@
+// Four independent joins read the same two inputs.
+relation pair(i32, i32);
+relation limit(i32, i32);
+relation less(i32, i32);
+relation reversed(i32, i32);
+relation starts(i32, i32);
+relation ends(i32, i32);
+
+pair(x, 0) <-- for x in 0..1024;
+limit(0, z) <-- for z in 0..4;
+
+less(x, z) <-- pair(x, y), limit(y, z) if x < z;
+reversed(z, x) <-- pair(x, y), limit(y, z) if x < z;
+starts(x, y) <-- pair(x, y), limit(y, z) if x < z;
+ends(y, z) <-- pair(x, y), limit(y, z) if x < z;

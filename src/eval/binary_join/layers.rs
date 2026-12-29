@@ -3,17 +3,20 @@
 
 use super::super::{Stratification, profile};
 use super::*;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+type SharedIndex = OnceLock<Result<Adjacency, EvalError>>;
 
 struct Task<'a> {
     plan: &'a Shape,
     left: &'a [Pair],
     right: &'a [Pair],
+    slot: usize,
 }
 
 struct Completed {
-    rows: Output,
-    sparse: bool,
+    scan: Scan,
     elapsed: Duration,
 }
 
@@ -23,20 +26,24 @@ impl Task<'_> {
         timer: RunTimer,
         measure: bool,
         used: &AtomicUsize,
+        slot: &SharedIndex,
     ) -> Result<Option<Completed>, EvalError> {
         let start = measure.then(Instant::now);
         timer.check()?;
-        let index = Adjacency::new(self.right, self.plan.right_key, timer)?;
+        let index = slot
+            .get_or_init(|| Adjacency::new(self.right, self.plan.right_key, timer))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        timer.check()?;
         let probe = Probe {
             shape: self.plan,
-            index: &index,
+            index,
             membership: FxHashSet::default(),
             timer,
         };
         let rows = probe.scan(Part::full(self.left), MAX_OUTPUT, Some(used))?;
-        Ok(rows.map(|rows| Completed {
-            rows,
-            sparse: matches!(index.keys, Keys::Sparse(_)),
+        Ok(rows.map(|scan| Completed {
+            scan,
             elapsed: start.map_or(Duration::ZERO, |s| s.elapsed()),
         }))
     }
@@ -46,6 +53,7 @@ impl Task<'_> {
 // except immutable pairs is visible to worker threads.
 fn collect(
     tasks: Vec<Task<'_>>,
+    indices: &[SharedIndex],
     timer: RunTimer,
     measure: bool,
 ) -> Result<Option<Vec<Completed>>, EvalError> {
@@ -55,8 +63,9 @@ fn collect(
         let mut pending = Vec::with_capacity(tasks.len());
         let mut failed = None;
         for task in tasks {
+            let slot = &indices[task.slot];
             match thread::Builder::new()
-                .spawn_scoped(scope, move || task.execute(timer, measure, counter))
+                .spawn_scoped(scope, move || task.execute(timer, measure, counter, slot))
             {
                 Ok(handle) => pending.push(handle),
                 Err(e) => {
@@ -154,43 +163,59 @@ impl Engine {
         for key in start..start + width {
             self.sync_layer(&plan.scc_reads[key], &plan.scc_writes[key]);
         }
-        let mut buffers = vec![[None, None]; width];
+        // Borrow each relation once for this batch. Generic pairs stay in
+        // disjoint caller-owned buffers until all readers have joined.
+        let mut buffers = vec![None; 2 * width];
+        let mut free = buffers.iter_mut();
+        let mut views = FxHashMap::default();
+        let mut slots = FxHashMap::default();
         let mut tasks = Vec::with_capacity(width);
-        for (offset, [l, r]) in buffers.iter_mut().enumerate() {
-            let rule = &plan.compiled[plan.sccs[start + offset][0]];
+        for key in start..start + width {
+            let rule = &plan.compiled[plan.sccs[key][0]];
             let [CBodyItem::Clause(a), CBodyItem::Clause(b)] = rule.body.as_slice() else {
                 return Ok(0);
             };
-            let Some(left) = snapshot(
-                &self.relations[&a.relation],
-                false,
-                self.timer,
-                l,
-                &mut self.joins.stats,
-            )?
-            else {
-                return Ok(0);
-            };
-            let Some(right) = snapshot(
-                &self.relations[&b.relation],
-                false,
-                self.timer,
-                r,
-                &mut self.joins.stats,
-            )?
-            else {
-                return Ok(0);
-            };
+            for name in [a.relation.as_str(), b.relation.as_str()] {
+                if let std::collections::hash_map::Entry::Vacant(entry) = views.entry(name) {
+                    let Some(view) = snapshot(
+                        &self.relations[name],
+                        false,
+                        self.timer,
+                        free.next().expect("at most two inputs per task"),
+                        &mut self.joins.stats,
+                    )?
+                    else {
+                        return Ok(0);
+                    };
+                    entry.insert(view);
+                } else {
+                    self.joins.stats.snapshot_reuses += 1;
+                }
+            }
+            let shape = rule.join.as_ref().expect("validated join shape");
+            let next = slots.len();
+            let slot = *slots
+                .entry((b.relation.as_str(), shape.right_key))
+                .or_insert(next);
             tasks.push(Task {
-                plan: rule.join.as_ref().expect("validated join shape"),
-                left,
-                right,
+                plan: shape,
+                left: views[a.relation.as_str()],
+                right: views[b.relation.as_str()],
+                slot,
             });
         }
-        let Some(batch) = collect(tasks, self.timer, self.profile.is_some())? else {
+        let indices: Vec<_> = (0..slots.len()).map(|_| SharedIndex::new()).collect();
+        let result = collect(tasks, &indices, self.timer, self.profile.is_some())?;
+        self.joins.stats.adjacency_builds += indices.len();
+        self.joins.stats.adjacency_reuses += width - indices.len();
+        let Some(batch) = result else {
             self.joins.stats.layer_capacity_fallbacks += 1;
             return Ok(0);
         };
+        self.joins.stats.sparse_indices += indices.iter().filter(|slot| {
+            matches!(slot.get(), Some(Ok(index)) if matches!(index.keys, Keys::Sparse(_)))
+        }).count();
+        drop(indices);
         // All candidate rows have the verified shape and i32 type. Readers are
         // independent of every head, so no second delta pass can add a row.
         self.timer.check()?;
@@ -202,7 +227,7 @@ impl Engine {
                 .relations
                 .get_mut(&head.relation)
                 .expect("validated destination");
-            write_rows(dest, head.args.len(), result.rows.into_iter());
+            write_rows(dest, head.args.len(), result.scan.rows.into_iter());
             dest.finish_input();
             for input in &plan.scc_reads[key] {
                 self.relations
@@ -210,7 +235,8 @@ impl Engine {
                     .expect("validated input")
                     .finish_input();
             }
-            self.joins.stats.sparse_indices += usize::from(result.sparse);
+            let stats = &mut self.joins.stats;
+            stats.pruned_probes = stats.pruned_probes.saturating_add(result.scan.pruned);
             if let Some(profile) = &mut self.profile {
                 profile.strata.push(profile::StratumProfile {
                     stratum: key,
@@ -231,7 +257,6 @@ impl Engine {
         stats.layer_batches += 1;
         stats.parallel_strata += width;
         stats.peak_layer_workers = stats.peak_layer_workers.max(width);
-        stats.adjacency_builds += width;
         stats.evaluations += width;
         stats.peak_workers = stats.peak_workers.max(1);
         Ok(width)

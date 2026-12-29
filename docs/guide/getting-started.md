@@ -49,10 +49,13 @@ Install the Rust target with `rustup target add wasm32-wasip1`. With Node 22 or 
 ```bash
 scripts/check.sh feature F13
 scripts/check.sh feature F14
+scripts/check.sh feature F15
 node target/wasi/run-wasi.mjs target/wasi/ascent-interpreter.wasm --expand-macros examples/macros.dl
 ```
 
-The runner maps the directory containing the last argument to `/input`. Use a dedicated input directory and run trusted modules only. WASI runs one interpreter thread. On Linux, use `ascent-interpreter --expand-macros examples/macros.dl` or start the REPL with the same flag. Use `--layer-workers 4 --profile` on independent joins and inspect `parallel_strata` for actual use.
+The runner maps the directory containing the last argument to `/input`. Use a dedicated input directory and run trusted modules only. WASI runs one interpreter thread. On Linux, use `ascent-interpreter --expand-macros examples/macros.dl` or start the REPL with the same flag. Use `--layer-workers 4 --profile` on independent joins and inspect `parallel_strata` for actual use. The same profile reports `adjacency_reuses` for shared indices and `pruned_probes` for comparisons that rule out an entire probe.
+
+From the extracted Linux package, run `./ascent-interpreter --profile --layer-workers 4 examples/shared.dl > shared.out`. The four joins share one index. Expect `adjacency_builds=1 adjacency_reuses=3` and `pruned_probes=4084` on stderr. Compare the file with the output of `./ascent-interpreter --no-compact-joins examples/shared.dl` to check relation order and values.
 
 ## REPL Commands
 

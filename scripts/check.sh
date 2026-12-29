@@ -114,7 +114,14 @@ case ${1:-local} in
                 test_matrix F14-minimal --no-default-features "${suite[@]}"
                 exit 0
                 ;;
-            *) echo "expected F01 through F14" >&2; exit 2 ;;
+            F15)
+                python3 -B scripts/guard.py
+                suite=(--test internal --test optimization --test incremental --test jit --test production --test extensions --test cli)
+                test_matrix F15-full --all-features "${suite[@]}"
+                test_matrix F15-minimal --no-default-features "${suite[@]}"
+                exit 0
+                ;;
+            *) echo "expected F01 through F15" >&2; exit 2 ;;
         esac
         cargo test --locked --offline --all-features "${suite[@]}"
         ;;
@@ -135,5 +142,5 @@ case ${1:-local} in
         ASCENT_ASAN_LEAKS=1 scripts/check-asan.sh
         "$0" perf --require-stable --require-quiet --cpu "$ASCENT_PERF_CPU" --baseline "$ASCENT_PERF_BASELINE"
         ;;
-    *) echo "usage: $0 local | feature F01..F14 | verified | perf [--baseline FILE] | production" >&2; exit 2 ;;
+    *) echo "usage: $0 local | feature F01..F15 | verified | perf [--baseline FILE] | production" >&2; exit 2 ;;
 esac

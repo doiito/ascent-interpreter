@@ -702,3 +702,39 @@ fn parallel_fallback_after_jit_declines_matches_native_output() {
         }
     }
 }
+
+#[test]
+fn repeated_probe_validation_distinguishes_columns_and_new_rows() {
+    let mut e = engine(
+        "relation a(i32,i32); relation b(i32,i32); relation c(i32,i32);
+         c(x,t) <-- a(x,y), b(y,z), b(t,z);",
+    );
+    #[cfg(feature = "jit-asm")]
+    e.enable_jit().unwrap();
+    e.insert("a", vec![Value::I32(1), Value::I32(2)]).unwrap();
+    for (key, value) in [(2, 3), (4, -1)] {
+        e.insert("b", vec![Value::I32(key), Value::I32(value)])
+            .unwrap();
+        e.run().unwrap();
+        e.materialize();
+        assert_eq!(e.relation("c").unwrap().len(), 1);
+        assert!(
+            e.relation("c")
+                .unwrap()
+                .contains(&[Value::I32(1), Value::I32(2)])
+        );
+        #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+        if value == -1 {
+            assert_eq!(e.jit_stats().compiled_strata, 0);
+            assert!(
+                e.jit_stats().fallback_strata[0]
+                    .1
+                    .contains("reserved empty key")
+            );
+        } else {
+            assert_eq!(e.jit_stats().compiled_strata, 1);
+        }
+        #[cfg(all(feature = "jit-asm", target_arch = "aarch64"))]
+        assert_eq!(e.jit_stats().compiled_strata, 1);
+    }
+}

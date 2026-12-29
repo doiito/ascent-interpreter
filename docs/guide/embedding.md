@@ -212,7 +212,7 @@ With profiling enabled, `engine.jit_stats().timings` reports elapsed time in pre
 
 `engine.set_layer_workers(n)?` allows 1 to 32 workers. The default is one. A full interpreted evaluation can run adjacent, non-recursive, single-rule joins with two i32 inputs in parallel. At least one input must contain 1,024 rows. Shared inputs are read-only. The entire batch has at most 1,048,576 input rows counted per use and 262,144 output candidates. Exceeding the output cap discards all private buffers and returns to ordinary scheduling. Worker failures return `JoinWorker`. A timeout before commit discards the batch.
 
-Join workers never run inside layer workers. JIT-enabled engines, incremental runs, disabled compact joins and relation budgets bypass cross-stratum dispatch. The last run's `join_stats()` includes `layer_batches`, `parallel_strata`, `peak_layer_workers` and `layer_capacity_fallbacks`. Parallel rule timings overlap and exclude ordered commit time. Measure `run()` to compare end-to-end costs.
+Join workers never run inside layer workers. JIT-enabled engines, incremental runs, disabled compact joins and relation budgets bypass cross-stratum dispatch. The last run's `join_stats()` includes `layer_batches`, `parallel_strata`, `peak_layer_workers` and `layer_capacity_fallbacks`. A batch borrows each input once. Joins on the same right relation and column share an immutable index. `adjacency_builds` and `adjacency_reuses` include work discarded on capacity fallback. `snapshot_reuses` counts repeated access to a batch input or a recursive left snapshot. `pruned_probes` counts rows or fragments skipped before individual neighbor comparisons in completed joins. Parallel rule timings include waiting for a shared index, overlap and exclude ordered commit time. Measure `run()` to compare end-to-end costs.
 
 ### Incremental updates and recursive joins
 
@@ -260,7 +260,7 @@ engine.register_type(
 
 Once registered, the type can be used in Datalog source:
 
-```datalog
+```text
 relation points(Point);
 points(Point(1, 2));
 points(Point(3, 4));

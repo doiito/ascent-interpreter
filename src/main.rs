@@ -106,8 +106,11 @@ impl Options {
                 joins.restored_indices
             );
             eprintln!(
-                "  packed_views={} parallel_slots={} peak_partition_slots={}",
-                joins.packed_views, joins.parallel_slots, joins.peak_partition_slots
+                "  packed_views={} parallel_slots={} peak_partition_slots={} pruned_probes={}",
+                joins.packed_views,
+                joins.parallel_slots,
+                joins.peak_partition_slots,
+                joins.pruned_probes
             );
             for layer in &profile.strata {
                 eprintln!(

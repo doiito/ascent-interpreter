@@ -133,7 +133,10 @@ fn worker_options_and_phase_timings() {
     assert!(output.status.success());
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostics.contains("compact_joins=0"));
-    assert!(diagnostics.contains("packed_views=0 parallel_slots=0 peak_partition_slots=0"));
+    assert!(
+        diagnostics
+            .contains("packed_views=0 parallel_slots=0 peak_partition_slots=0 pruned_probes=0")
+    );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("parallel_slots"));
     #[cfg(all(
         feature = "jit-asm",
@@ -209,6 +212,19 @@ fn explicit_extensions_control_cli_and_repl() {
     assert!(run.status.success());
     assert!(String::from_utf8_lossy(&run.stdout).contains("mirror (2 tuples)"));
     assert!(String::from_utf8_lossy(&run.stderr).contains("parallel_strata=0"));
+    let serial = cli(&["--no-compact-joins", "examples/shared.dl"], "");
+    let parallel = cli(
+        &["--profile", "--layer-workers", "4", "examples/shared.dl"],
+        "",
+    );
+    assert!(serial.status.success() && parallel.status.success());
+    assert_eq!(serial.stdout, parallel.stdout);
+    let diagnostics = String::from_utf8_lossy(&parallel.stderr);
+    assert!(
+        diagnostics.contains("parallel_strata=4 peak_layer_workers=4 layer_capacity_fallbacks=0")
+    );
+    assert!(diagnostics.contains("adjacency_builds=1 adjacency_reuses=3 snapshot_reuses=6"));
+    assert!(diagnostics.contains("pruned_probes=4084"));
     let run = cli(
         &["--expand-macros"],
         "relation a(i32);\nmacro m($x: expr) { a($x) }\nm!(5);\n:query a(_)\n:quit\n",

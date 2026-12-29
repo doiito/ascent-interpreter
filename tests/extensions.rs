@@ -236,23 +236,41 @@ fn layer_limits_and_native_priority_prevent_dispatch() {
 
 #[test]
 fn oversized_parallel_batch_replays_without_partial_output() {
-    let mut e = engine(
-        "relation a(i32,i32); relation b(i32,i32);
-        relation c(i32,i32); relation d(i32,i32);
-        c(y,z) <-- a(x,y), b(y,z); d(z,y) <-- a(x,y), b(y,z);",
-    );
-    for i in 0..1024 {
-        e.insert("a", vec![Value::I32(i), Value::I32(0)]).unwrap();
+    for overflow in [false, true] {
+        let mut e = engine(
+            "relation a(i32,i32); relation b(i32,i32);
+            relation c(i32,i32); relation d(i32,i32);
+            c(y,z) <-- a(x,y), b(y,z); d(z,y) <-- a(x,y), b(y,z) if y < z;",
+        );
+        for i in 0..1024 {
+            e.insert("a", vec![Value::I32(i), Value::I32(0)]).unwrap();
+        }
+        for i in 1..=128 {
+            e.insert("b", vec![Value::I32(0), Value::I32(i)]).unwrap();
+        }
+        // Two tasks produce exactly 2^18 candidates. Only c accepts the
+        // extra match, so one more ticket must discard the entire batch.
+        if overflow {
+            e.insert("a", vec![Value::I32(1024), Value::I32(1)])
+                .unwrap();
+            e.insert("b", vec![Value::I32(1), Value::I32(0)]).unwrap();
+        }
+        e.set_layer_workers(2).unwrap();
+        e.run().unwrap();
+        let s = e.join_stats();
+        assert_eq!(s.layer_capacity_fallbacks, usize::from(overflow));
+        assert_eq!(s.adjacency_reuses, 1);
+        assert_eq!(s.adjacency_builds, if overflow { 3 } else { 1 });
+        assert_eq!(s.parallel_strata, if overflow { 0 } else { 2 });
+        assert_eq!(e.relation("c").unwrap().len(), 128 + usize::from(overflow));
+        assert_eq!(e.relation("d").unwrap().len(), 128);
+        assert_eq!(
+            e.relation("c")
+                .unwrap()
+                .contains(&[Value::I32(1), Value::I32(0)]),
+            overflow
+        );
     }
-    for i in 0..129 {
-        e.insert("b", vec![Value::I32(0), Value::I32(i)]).unwrap();
-    }
-    e.set_layer_workers(2).unwrap();
-    e.run().unwrap();
-    assert_eq!(e.join_stats().layer_capacity_fallbacks, 1);
-    assert_eq!(e.join_stats().parallel_strata, 0);
-    assert_eq!(e.relation("c").unwrap().len(), 129);
-    assert_eq!(e.relation("d").unwrap().len(), 129);
 }
 
 #[path = "support/ring.rs"]
@@ -299,6 +317,103 @@ fn large_recursive_layer_isolates_changes_and_rejects_zero_capacity() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn layer_indices_are_shared_by_relation_and_key_only() {
+    let src = "relation a(i32,i32); relation b(i32,i32); relation other(i32,i32);
+        relation c(i32,i32); relation d(i32,i32); relation f(i32,i32); relation g(i32,i32);
+        c(x,z) <-- a(x,y), b(y,z);
+        d(z,x) <-- a(x,y), b(y,z);
+        f(x,z) <-- a(x,y), b(z,y);
+        g(x,z) <-- a(x,y), other(y,z);";
+    let mut e = engine(src);
+    e.set_layer_workers(4).unwrap();
+    let mut serial = engine(src);
+    serial.set_compact_joins(false);
+    let tag = e.intern_source("right");
+    for e in [&mut serial, &mut e] {
+        for x in 0..1024 {
+            e.insert("a", vec![Value::I32(x), Value::I32(x % 2)])
+                .unwrap();
+        }
+        for y in [0, 1, i32::MIN] {
+            e.insert("other", vec![Value::I32(y), Value::I32(42)])
+                .unwrap();
+        }
+    }
+    for z in [8, 9] {
+        for e in [&mut serial, &mut e] {
+            let tag = e.intern_source("right");
+            for (a, b) in [(0, z), (1, i32::MIN), (i32::MAX, 1)] {
+                e.insert_with_source("b", vec![Value::I32(a), Value::I32(b)], tag)
+                    .unwrap();
+            }
+        }
+        serial.run().unwrap();
+        e.run().unwrap();
+        let s = e.join_stats();
+        assert_eq!((s.parallel_strata, s.layer_batches), (4, 1));
+        assert_eq!((s.adjacency_builds, s.adjacency_reuses), (3, 1));
+        assert_eq!((s.snapshot_reuses, s.sparse_indices), (5, 3));
+        assert_eq!(
+            s.packed_views,
+            if cfg!(feature = "specialized") { 3 } else { 0 }
+        );
+        for name in ["c", "d", "f", "g"] {
+            assert_eq!(output(&e, name), output(&serial, name));
+        }
+        assert!(
+            e.relation("c")
+                .unwrap()
+                .contains(&[Value::I32(0), Value::I32(z)])
+        );
+        assert_eq!(e.retract_source(tag), 3);
+        let old = serial.intern_source("right");
+        assert_eq!(serial.retract_source(old), 3);
+    }
+}
+
+#[test]
+fn signed_filter_bounds_preserve_order_and_split_rows() {
+    let src = "relation a(i32,i32); relation b(i32,i32);
+        relation c(i32,i32); relation d(i32,i32); relation f(i32,i32); relation g(i32,i32);
+        c(x,z) <-- a(x,y), b(z,y) if x < z;
+        d(x,z) <-- a(x,y), b(z,y) if z < x;
+        f(y,z) <-- a(x,y) if x < y, b(z,y) if y < z;
+        g(y,z) <-- a(x,y), b(z,y) if z < z;";
+    let create = || {
+        let mut base = engine(src);
+        // 4097 left rows of degree six put all three cuts inside a list.
+        for x in (-2048..2047).chain([i32::MIN, i32::MAX]) {
+            base.insert("a", vec![Value::I32(x), Value::I32(x % 4)])
+                .unwrap();
+        }
+        for y in -3..=3 {
+            for z in [4, -8, 0, -2, 8, 1] {
+                base.insert("b", vec![Value::I32(z), Value::I32(y)])
+                    .unwrap();
+            }
+        }
+        base
+    };
+    let mut reference = create();
+    reference.set_compact_joins(false);
+    reference.run().unwrap();
+    for (layers, workers) in [(4, 1), (1, 4), (1, 1)] {
+        let mut e = create();
+        e.set_layer_workers(layers).unwrap();
+        e.set_join_workers(workers).unwrap();
+        e.run().unwrap();
+        let s = e.join_stats();
+        assert_eq!(s.evaluations, 4);
+        assert_eq!(s.peak_workers, workers);
+        assert_eq!(s.parallel_strata, if layers == 1 { 0 } else { 4 });
+        assert!(s.pruned_probes >= 10_000);
+        for name in ["c", "d", "f", "g"] {
+            assert_eq!(output(&e, name), output(&reference, name));
         }
     }
 }

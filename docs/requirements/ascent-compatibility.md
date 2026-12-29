@@ -86,6 +86,10 @@
 | F14-04 | 递归自连接 | 已验证 | self_join_variants_keep_complete_indices | 外层差量游标独占寄存器，内层全量及时更新 |
 | F14-05 | 宽行递归写入 | 已验证 | recursive_wide_rows_survive_packed_growth | 三列递归写入扩容后按行核对 |
 | F14-06 | 冷编译递归输入分类 | 已验证 | mutually_recursive_heads_drive_each_other | 两端共用整层写集，变体覆盖相互依赖的生产者 |
+| F15-01 | 独立层批内只读共享 | 已验证 | layer_indices_are_shared_by_relation_and_key_only | 同表同列共用索引，层间保留原有读写屏障 |
+| F15-02 | 连接前过滤 | 已验证 | signed_filter_bounds_preserve_order_and_split_rows | 按有符号值域保守排除，保留逐项检查和输出顺序 |
+| F15-03 | 原生只读投影 | 已验证 | read_only_inputs_have_no_native_delta_projection | x86-64 只读输入无近期副本，两个后端对照冷热三角形 |
+| F15-04 | 保留键检查复用 | 已验证 | repeated_probe_validation_distinguishes_columns_and_new_rows | x86-64 仅在本次校验借用期间复用，ARM64 检查原生结果 |
 
 ## F05 候选需求与升级条件
 

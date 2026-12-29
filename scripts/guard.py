@@ -70,6 +70,7 @@ def matrix_evidence(targets, matrix=None):
     expected.update(f"F12-{n:02}" for n in range(1, 10))
     expected.update(f"F13-{n:02}" for n in range(1, 5))
     expected.update(f"F14-{n:02}" for n in range(1, 7))
+    expected.update(f"F15-{n:02}" for n in range(1, 5))
     backlog = {"F05-05"}
     require(requirements.keys() == expected, "incomplete requirements coverage")
     tracked = {key for key in expected if not key.startswith(("F01-", "F02-", "F03-"))}
@@ -201,6 +202,7 @@ FEATURE_SUITES = {
     "F10": {"cli", "optimization", "incremental", "production"},
     "F13": {"extensions", "cli", "review", "optimization", "incremental"},
     "F14": {"internal", "optimization", "incremental", "jit", "production", "extensions"},
+    "F15": {"internal", "optimization", "incremental", "jit", "production", "extensions", "cli"},
     "F12": {"review", "cli", "fuzz_pipeline", "unit_ast", "unit_desugar", "unit_ir",
             "engine", "internal", "runtime", "incremental", "optimization", "jit", "production"},
 }

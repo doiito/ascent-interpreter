@@ -4,6 +4,7 @@
 
 ### Added
 
+- Linux packages include `examples/shared.dl` and check parallel output and index reuse against the generic interpreter.
 - `Relation::indexed_columns()` and regression checks for deferred materialization, lattice ordering and packed recursive joins.
 
 - A single-threaded WASI Preview 1 command module with a Node runner, CI artifact and end-to-end checks.
@@ -35,6 +36,9 @@
 - Native and cross-target acceptance gates, differential tests, concurrent cache stress and performance comparisons.
 
 ### Changed
+
+- Independent strata share batch-local input snapshots and keyed adjacency indices. Signed comparison bounds skip impossible neighbor scans, reported by `pruned_probes`.
+- The x86-64 JIT omits recent projections for read-only inputs and reuses repeated reserved-key checks within validation.
 
 - Full interpreter column maps build on demand. Packed inserts reuse vacant deduplication slots until a resize.
 - Both JIT backends classify recursive inputs once per cold compilation. The x86-64 packed path skips unused full-index updates in linear right recursion.

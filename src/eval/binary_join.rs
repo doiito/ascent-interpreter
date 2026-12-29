@@ -41,6 +41,8 @@ pub struct JoinStats {
     pub adjacency_builds: usize,
     pub adjacency_reuses: usize,
     pub snapshot_reuses: usize,
+    /// Left rows (or row fragments) proved empty before probing a neighbor list.
+    pub pruned_probes: u64,
     /// Generic probes that needed the deferred index after routing declined.
     pub restored_indices: usize,
     /// Full inputs read directly from packed storage, without copying pairs.
@@ -81,17 +83,23 @@ struct Adjacency {
     keys: Keys,
     offsets: Vec<usize>,
     neighbors: Vec<i32>,
+    value_min: i32,
+    value_max: i32,
 }
 
 impl Adjacency {
     fn new(rows: &[Pair], col: usize, timer: RunTimer) -> Result<Self, EvalError> {
         let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+        let (mut value_min, mut value_max) = (i32::MAX, i32::MIN);
         for (i, row) in rows.iter().enumerate() {
             if i % 1024 == 0 {
                 timer.check()?;
             }
             lo = lo.min(row[col] as i32);
             hi = hi.max(row[col] as i32);
+            let value = row[1 - col] as i32;
+            value_min = value_min.min(value);
+            value_max = value_max.max(value);
         }
         let span = (i64::from(hi) - i64::from(lo) + 1).max(0) as u64;
         let (keys, groups) = if span <= 2 * rows.len() as u64 {
@@ -141,6 +149,8 @@ impl Adjacency {
             keys,
             offsets,
             neighbors,
+            value_min,
+            value_max,
         })
     }
 
@@ -343,6 +353,11 @@ struct Probe<'a> {
 
 type Output = Vec<[i32; 3]>;
 
+struct Scan {
+    rows: Output,
+    pruned: u64,
+}
+
 // Each pass adds private output buffers. Keep them in input order until
 // every delta pass succeeds, then consume them directly without a merge copy.
 #[derive(Default)]
@@ -352,10 +367,12 @@ struct Candidates {
     len: usize,
     slots: u64,
     peak: u64,
+    pruned: u64,
 }
 
 impl Candidates {
-    fn push(&mut self, rows: Output) {
+    fn push(&mut self, Scan { rows, pruned }: Scan) {
+        self.pruned += pruned;
         self.len += rows.len();
         if self.first.is_empty() {
             self.first = rows;
@@ -371,14 +388,23 @@ impl Probe<'_> {
         part: Part<'_>,
         budget: usize,
         shared: Option<&AtomicUsize>,
-    ) -> Result<Option<Output>, EvalError> {
+    ) -> Result<Option<Scan>, EvalError> {
         let mut out = Vec::new();
+        let mut pruned = 0;
         let plan = self.shape;
         for (i, pair) in part.left.iter().enumerate() {
             if i % 1024 == 0 {
                 self.timer.check()?;
             }
             let [x, y] = pair.map(|v| v as i32);
+            // Use the most favorable value on each side of a strict comparison.
+            // The bounds cover every key and every fragment of a split row.
+            if plan.filter.iter().any(|&(a, b)| {
+                a == b || [x, y, self.index.value_min][a] >= [x, y, self.index.value_max][b]
+            }) {
+                pruned += 1;
+                continue;
+            }
             let mut neighbors = self.index.get([x, y][plan.left_key]);
             if i + 1 == part.left.len() && part.end != 0 {
                 neighbors = &neighbors[..part.end];
@@ -409,7 +435,7 @@ impl Probe<'_> {
                 out.push(plan.output.map(|j| row[j]));
             }
         }
-        Ok(Some(out))
+        Ok(Some(Scan { rows: out, pruned }))
     }
 
     fn execute(
@@ -633,6 +659,7 @@ impl Engine {
         stats.parallel_evaluations += usize::from(peak > 1);
         stats.peak_workers = stats.peak_workers.max(peak);
         stats.sparse_indices += sparse;
+        stats.pruned_probes = stats.pruned_probes.saturating_add(rows.pruned);
         stats.parallel_slots = stats.parallel_slots.saturating_add(rows.slots);
         stats.peak_partition_slots = stats.peak_partition_slots.max(rows.peak);
         let rows = rows

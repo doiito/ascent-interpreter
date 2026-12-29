@@ -645,6 +645,10 @@ pub(crate) fn validate(
             "expected packed relation {name} with arity {arity}"
         )),
     };
+    // Adjacent probes of the same key (including a closing triangle
+    // edge) can share this validation while the packed rows are borrowed.
+    #[cfg(target_arch = "x86_64")]
+    let mut checked = None;
     for rule in rules {
         eligible(rule)?;
         for head in &rule.heads {
@@ -658,14 +662,18 @@ pub(crate) fn validate(
                 CBodyItem::Clause(c) => {
                     check(&c.relation, c.args.len())?;
                     #[cfg(target_arch = "x86_64")]
-                    if !c.bound_cols.is_empty()
+                    if let Some(&col) = c.bound_cols.first()
+                        && checked != Some((&c.relation, col))
                         && let Relation::Packed(rel) = &relations[&c.relation]
-                        && rel
+                    {
+                        if rel
                             .packed_data
                             .chunks_exact(rel.arity)
-                            .any(|row| row[c.bound_cols[0]] == u32::MAX)
-                    {
-                        return Err("indexed relation contains reserved empty key".into());
+                            .any(|row| row[col] == u32::MAX)
+                        {
+                            return Err("indexed relation contains reserved empty key".into());
+                        }
+                        checked = Some((&c.relation, col));
                     }
                 }
                 CBodyItem::Aggregation(a) => {

@@ -30,6 +30,10 @@ fn layers(program: &Program, workers: usize, fanout: i32) -> u128 {
         if workers == 1 { 0 } else { workers }
     );
     assert_eq!(e.join_stats().layer_capacity_fallbacks, 0);
+    let builds = 4 / workers;
+    assert_eq!(e.join_stats().adjacency_builds, builds);
+    assert_eq!(e.join_stats().adjacency_reuses, 4 - builds);
+    assert_eq!(e.join_stats().pruned_probes, 4 * (8193 - fanout as u64));
     for name in ["c", "d", "f", "g"] {
         let result = e.relation(name).unwrap();
         assert_eq!(result.len(), (fanout * (fanout - 1) / 2) as usize);

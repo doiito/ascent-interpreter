@@ -51,6 +51,7 @@ class ReleaseTests(unittest.TestCase):
             with tarfile.open(path) as archive:
                 root = path.name.removesuffix(".tar.gz")
                 for name, marker in [("examples/macros.dl", b"macro emit"),
+                                     ("examples/shared.dl", b"pair(x, 0)"),
                                      ("LICENSE-MIT", b"Permission is hereby granted"),
                                      ("LICENSE-APACHE", b"END OF TERMS AND CONDITIONS")]:
                     content = archive.extractfile(f"{root}/{name}").read()

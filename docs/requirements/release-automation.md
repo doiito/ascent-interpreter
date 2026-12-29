@@ -48,7 +48,7 @@ test -z "$(git status --porcelain)" &&
 
 从同一发布页将目标架构压缩包与 `SHA256SUMS` 保存到空目录。x86-64 包面向 Linux GNU 环境，按 Ubuntu 24.04 构建，旧版 glibc 需另行验证。ARM64 包面向 Linux musl。只下载其中一个包时可运行 README 的单包命令。下载两包后务必在同一目录执行 `sha256sum --check SHA256SUMS`，要求两项均为 OK。校验和用于核对文件完整性，另需核对发布来源与标签。
 
-每个 Linux 归档含独立目录和八个文件，包括 LICENSE-MIT、LICENSE-APACHE 以及 paths.dl 和 macros.dl 两份示例。核对 `BUILD.json` 的 commit、target、tag 和 binary_sha256，运行解压目录中的 `./ascent-interpreter --jit-stats --profile examples/paths.dl` 应输出 3 条边、6 条可达路径，报告两层机器码接管和零次回退。也可查看随附的 README 和变更日志。
+每个 Linux 归档含独立目录和九个文件，包括 LICENSE-MIT、LICENSE-APACHE 以及 paths.dl、macros.dl 和 shared.dl 三份示例。核对 `BUILD.json` 的 commit、target、tag 和 binary_sha256，运行解压目录中的 `./ascent-interpreter --jit-stats --profile examples/paths.dl` 应输出 3 条边、6 条可达路径，报告两层机器码接管和零次回退。两端再执行 `./ascent-interpreter --profile --layer-workers 4 examples/shared.dl`，与 `--no-compact-joins` 的完整 stdout 对照。应有四层并行、一次邻接表构建、三次复用、六次快照复用和 4084 次探测排除。未命中、出现容量回退或结果不同都会阻断打包验收。
 
 ## DESIGN
 

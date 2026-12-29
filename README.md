@@ -4,7 +4,7 @@ Parse and evaluate [Ascent](https://github.com/s-arash/ascent) Datalog rules at 
 
 [doiito/ascent-interpreter](https://github.com/doiito/ascent-interpreter) is maintained independently from its origin, [pterror/ascent-interpreter](https://github.com/pterror/ascent-interpreter). This repository owns its roadmap, tests and releases. The shared history and licensing remain intact. The reference for language comparisons is [Ascent 0.8.1](https://docs.rs/ascent/0.8.1/ascent/).
 
-**Release status.** This is a development candidate. The [current inventory](scripts/targets.tsv) requires 490 full-feature, 351 interpreter-only and 202 ASan integration tests. The two functional inventories run on native x86-64 and ARM64 under QEMU. The sanitizer suite runs on x86-64 with leak detection. [Validation history](docs/requirements/history.md) preserves results by revision, including the latest variability failure on a shared host. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware.
+**Release status.** This is a development candidate. The [current inventory](scripts/targets.tsv) requires 494 full-feature, 355 interpreter-only and 206 ASan integration tests. The two functional inventories run on native x86-64 and ARM64 under QEMU. The sanitizer suite runs on x86-64 with leak detection. [Validation history](docs/requirements/history.md#f15) records the shared-host measurements and their limits. **Production qualification is pending.** The [production gate](docs/requirements/release.md) requires dedicated hardware, a reviewed schema 2 baseline and a matching idle CPU. ARM64 validation here covers QEMU functionality only.
 
 [Read the online documentation](https://doiito.github.io/ascent-interpreter/) or browse the [local overview](docs/index.md), [CLI guide](docs/guide/getting-started.md), [Rust embedding guide](docs/guide/embedding.md) and [execution architecture](docs/reference/architecture.md).
 
@@ -211,11 +211,23 @@ Use `--layer-workers 4 --profile` or `engine.set_layer_workers(4)?` for multiple
 
 The default is one worker. Counts range from 1 to 32. Cross-stratum and within-join workers never nest. JIT-enabled engines, relation budgets and incremental calls stay on their usual paths. A batch fits at most 1,048,576 input rows and 262,144 candidate rows before deduplication. On candidate overflow all private output is discarded and the engine resumes ordinary scheduling. Check `parallel_strata`, `peak_layer_workers` and `layer_capacity_fallbacks` before attributing a speedup to this feature.
 
+Each batch shares a read-only view per input and one adjacency index per right relation and key column. Four eligible strata using the same right key in a single batch build one index and reuse it three times. Check `adjacency_builds`, `adjacency_reuses` and `snapshot_reuses` with `--profile`. The views expire before the next batch. Output buffers remain private to each worker.
+
+Try the [shared input example](examples/shared.dl) from the source tree or an extracted Linux package.
+
+```bash
+./ascent-interpreter --profile --layer-workers 4 examples/shared.dl > shared.out
+```
+
+Use `target/release/ascent-interpreter` when building from source. The profile shows `parallel_strata=4`, `adjacency_builds=1 adjacency_reuses=3 snapshot_reuses=6` and `pruned_probes=4084`. The file contains all relations, including the six pairs in `less`.
+
 `cargo bench --locked --offline --bench scaling` records end-to-end evaluation times for four independent joins. It also measures compilation and finalized instruction bytes for recursive layers of 8, 32 and 128 rules. JIT profiling reports `emitted_code_bytes` on both backends. A cache hit emits zero new bytes. [The design](docs/requirements/extension-design.md) explains why per-segment caching remains a candidate.
+
+On the [shared-host measurements](docs/requirements/history.md#跨层与大层), four-worker evaluation of the two filtered workloads took 56% and 47% less time than the previous revision with four workers. One worker was fastest on both optimized workloads. Start with the default and measure your own data. The first 64-stratum full rerun exceeded the regression limit. Four follow-up comparisons did not reproduce it. Production qualification remains pending.
 
 ## Choosing a join path
 
-With JIT enabled, eligible strata run as machine code first. In the interpreter, rules such as `path(x,z) <-- edge(x,y), edge(y,z);` can use a compact adjacency index. The two inputs must be binary i32 relations sharing one variable. The rule may add a fully bound membership test and signed less-than conditions. A single head projects two or three variables. Other shapes use the generic evaluator.
+With JIT enabled, eligible strata run as machine code first. In the interpreter, rules such as `path(x,z) <-- edge(x,y), edge(y,z);` can use a compact adjacency index. The two inputs must be binary i32 relations sharing one variable. The rule may add a fully bound membership test and signed less-than conditions. When a comparison cannot hold for any right-hand value, the engine skips the probe. `pruned_probes` counts these skipped left rows or row fragments. A single head projects two or three variables. Other shapes use the generic evaluator.
 
 ```bash
 target/release/ascent-interpreter --profile --join-workers 4 examples/paths.dl
@@ -224,7 +236,7 @@ target/release/ascent-interpreter --profile --no-compact-joins examples/paths.dl
 
 Use `engine.set_join_workers(4).unwrap()` to request up to four workers or `engine.set_compact_joins(false)` to compare against generic evaluation. The range is 1 to 32. Small joins stay serial, including this example. The worker limit grows by one for each 1,024 left rows. Inspect `engine.join_stats()` for the actual worker count, packed views and capacity fallbacks. Concurrent engines each have their own limit.
 
-On `examples/paths.dl`, the default interpreter reports `packed_views=2` and `adjacency_builds=1 adjacency_reuses=2` and returns six reachable pairs. With the JIT enabled, two strata run native code. For a long-lived engine, enable profiling and inspect `execution_profile().unwrap().reused_dependencies` after incremental evaluation.
+On `examples/paths.dl`, the default interpreter reports `packed_views=2` and `adjacency_builds=1 adjacency_reuses=2` and returns six reachable pairs. With the JIT enabled, two strata run native code. The x86-64 native path skips recent-row copies and indices for inputs that the current stratum only reads. Repeated probes of the same column can reuse the reserved-key check during validation. See the [F15 design and limits](docs/requirements/optimization.md#f15). For a long-lived engine, enable profiling and inspect `execution_profile().unwrap().reused_dependencies` after incremental evaluation.
 
 A recursive layer can keep one full read-only left snapshot or right adjacency index. It discards that data when the layer returns. See the [incremental design](docs/requirements/incremental-optimization.md) for lifetime and invalidation rules. Sparse keys use a map of group numbers. Each input is limited to 1,048,576 rows on this path. All partitions and delta passes of a rule evaluation share a limit of 262,144 candidates after filtering and before deduplication. A hot key can use the remaining budget. Exceeding the limit discards all pending candidates and reruns the rule through the generic path.
 
@@ -272,6 +284,7 @@ scripts/check.sh feature F12
 rustup target add wasm32-wasip1
 scripts/check.sh feature F13
 scripts/check.sh feature F14
+scripts/check.sh feature F15
 scripts/check.sh verified
 scripts/check.sh perf
 ```

@@ -378,8 +378,8 @@ impl PackedStorage {
     ///
     /// - `total`:  covers all tuples in `packed_data[0..count*arity]`, column indices built
     ///   (skipped for sink relations since they are never probed as body clauses).
-    /// - `recent`: covers only the recent tuples (gathered from `self.recent` index list).
-    /// - `new`:    empty write buffer with initial capacity 64 tuples.
+    /// - `recent`: populated only for mutable inputs with a delta variant.
+    /// - `new`:    empty write buffer with a membership table.
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) fn build_native_projection(&self) -> crate::eval::jit::storage::JitNativeRelData {
         self.build_projection(self.jit_is_edb && !self.jit_is_sink)
@@ -395,16 +395,11 @@ impl PackedStorage {
         let arity = self.arity;
         let total_slice = &self.packed_data[0..self.count * arity.max(1)];
 
-        // Gather recent tuples into a contiguous slice.
-        // Sink relations are never body clauses, so their `recent` is never JIT-scanned.
-        let recent = if self.jit_is_sink {
-            // Skip the gather + build entirely for sink relations.
-            JitRelData::build_from_packed_no_tupleset(&[], arity, false)
+        // Only relations written by this stratum can have a recent variant.
+        // Keep the descriptor for the native ABI, without gathering EDB rows.
+        let recent = if self.jit_is_edb || self.jit_is_sink {
+            JitRelData::new_empty(arity)
         } else {
-            // `recent` is only sequentially iterated (outer scan), never key-probed.
-            // Skip both tuple_set and JitColIndex (build_indices=false) to avoid
-            // O(n log n) sort cost on every stratum run.
-            //
             // Fast path: when recent indices are contiguous (always true after batch
             // native flush), pass a direct slice of packed_data — no gather, no allocation.
             // O(1) check: indices are unique+monotone, so last-first+1==n ↔ contiguous.
@@ -431,11 +426,6 @@ impl PackedStorage {
                     &recent_buf
                 }
             };
-            // Build col_indices for recent when the relation needs them.  When the
-            // same EDB relation appears as both outer scan (level 0) and inner scan
-            // (level >= 1) in different rules/variants, the "recent" variant at the
-            // inner level probes col_indices.  For EDB, recent is typically empty
-            // after the first advance, so the index build is O(1).
             JitRelData::build_from_packed_no_tupleset(recent_data, arity, build_indices)
         };
 
@@ -451,51 +441,21 @@ impl PackedStorage {
         }
     }
 
-    /// Like `build_native_projection` but uses a pre-built (cached) `total` JitRelData
-    /// instead of re-sorting and rebuilding JitColIndex. O(n) memcpy for total vs O(n log n).
+    /// Attach a cached read-only total to a fresh native frame.
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) fn build_native_projection_with_total(
         &self,
         total: Box<crate::eval::jit::storage::JitRelData>,
     ) -> crate::eval::jit::storage::JitNativeRelData {
         use crate::eval::jit::storage::{JitNativeRelData, JitRelData};
+        debug_assert!(self.jit_is_edb && !self.jit_is_sink);
         let arity = self.arity;
-        let build_indices = self.jit_is_edb && !self.jit_is_sink;
-        let recent = if self.jit_is_sink {
-            JitRelData::build_from_packed_no_tupleset(&[], arity, false)
-        } else {
-            // Fast path: contiguous indices → direct slice, no gather, no allocation.
-            let n_recent = self.recent.len();
-            let recent_buf: Vec<u32>;
-            let recent_data: &[u32] = if n_recent == 0 || arity == 0 {
-                &[]
-            } else {
-                let first = self.recent[0];
-                let last = self.recent[n_recent - 1];
-                if last - first + 1 == n_recent {
-                    let start = first * arity;
-                    &self.packed_data[start..start + n_recent * arity]
-                } else {
-                    recent_buf = {
-                        let mut buf = Vec::with_capacity(n_recent * arity);
-                        for &idx in &self.recent {
-                            buf.extend_from_slice(
-                                &self.packed_data[idx * arity..idx * arity + arity],
-                            );
-                        }
-                        buf
-                    };
-                    &recent_buf
-                }
-            };
-            JitRelData::build_from_packed_no_tupleset(recent_data, arity, build_indices)
-        };
         JitNativeRelData {
             total,
-            recent,
+            recent: JitRelData::new_empty(arity),
             new: JitRelData::build_from_packed(&[], arity, false),
             total_built_count: self.count,
-            build_indices,
+            build_indices: true,
         }
     }
 
@@ -848,24 +808,11 @@ impl PackedStorage {
             let build_indices = native.build_indices;
 
             if self.jit_is_edb {
-                // EDB: total never changes. Always reset recent to empty.
-                // `recent` is only iterated, never probed as a membership set —
-                // skip tuple_set to avoid O(n) hash-build cost.
-                // NOTE: recent must be rebuilt (not just len=0 in-place) because EDB recent
-                // may be used as an inner scan in semi-naive Variant 2+, which probes
-                // col_indices. The new empty JitRelData has col_indices built for empty data
-                // (all ranges = empty), giving correct no-match behavior.
-                //
-                // Fast path: if self.recent is already empty AND native.recent is already
-                // an empty JitRelData (len=0, col_indices correct for empty data), skip the
-                // drop+alloc cycle. EDB relations have static facts, so self.recent is empty
-                // for all fixpoint iterations after the first — saving 3 allocs + 3 frees
-                // per EDB relation per iteration in the common case.
-                if !self.recent.is_empty() || native.recent.len > 0 {
-                    native.recent =
-                        JitRelData::build_from_packed_no_tupleset(&[], arity, build_indices);
+                // Discard stale delta rows on a change of role. The current
+                // stratum only reads the full EDB projection.
+                if native.recent.len != 0 {
+                    native.recent = JitRelData::new_empty(arity);
                 }
-                // `new` was already reset above by the swap.
             } else {
                 // IDB: extend total with only the new delta tuples; rebuild indices.
                 let prev_count = native.total_built_count;
@@ -921,10 +868,6 @@ impl PackedStorage {
                 // `recent` JitRelData is never scanned by the JIT. Skip the rebuild
                 // entirely for them (keep existing data; it is never accessed).
                 if !self.jit_is_sink {
-                    // `recent` may be key-probed when the same EDB relation appears as
-                    // both outer and inner scan in the recent variant.  Build col_indices
-                    // when the relation needs them (build_indices=true).
-                    //
                     // Fast path: contiguous recent indices (always true after batch native
                     // flush) → direct slice into packed_data, no gather Vec needed.
                     let n_recent = self.recent.len();
