@@ -2,6 +2,12 @@
 
 本流程向 [GitHub Releases](https://github.com/doiito/ascent-interpreter/releases) 交付 Linux 命令行程序。库的 crates.io 发布、生产性能审批和生产部署各自独立。ARM64 仅做 QEMU 功能验证。正式部署还需按[生产门禁](release.md)审批。
 
+## 文档站部署
+
+[在线文档](https://doiito.github.io/ascent-interpreter/) 使用 GitHub Pages，站点路径为 `/ascent-interpreter/`。推送到 master 的变更涉及 `docs/**` 或 `.github/workflows/deploy-docs.yml` 时，[Deploy Docs](https://github.com/doiito/ascent-interpreter/actions/workflows/deploy-docs.yml) 自动构建并部署。仅修改仓库根目录 README 不会触发站点更新。文档部署不会发布新版本。
+
+需要重建当前站点时，在工作流页选择 Run workflow 和 master。构建通过后还需检查 deploy 任务及站点的 HTTPS 地址。部署被跳过时，检查 [Pages 设置](https://github.com/doiito/ascent-interpreter/settings/pages) 中的发布源是否为 GitHub Actions，确认启用后重新触发工作流。工作流已有构建和上传步骤。恢复旧内容时，将已验证的文档修正提交到 master 并检查首页、静态资源、指南和验收记录。
+
 ## 日常 CI 自动生成发布包
 
 推送到 master、向 master 提交 PR 或手动运行 [CI](https://github.com/doiito/ascent-interpreter/actions/workflows/ci.yml) 都会触发构建。三个检查任务通过后，assemble 自动生成 `release-assets`。在运行摘要点击 Download release-assets，或从 Artifacts 区域下载。解压 ZIP 后核对两包摘要。也可选择具体运行编号下载。

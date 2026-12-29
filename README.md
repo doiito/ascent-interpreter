@@ -6,7 +6,7 @@ Parse and evaluate [Ascent](https://github.com/s-arash/ascent) Datalog rules at 
 
 **Release status.** This is a development candidate. The [current inventory](scripts/targets.tsv) requires 490 full-feature, 351 interpreter-only and 202 ASan integration tests. The two functional inventories run on native x86-64 and ARM64 under QEMU. The sanitizer suite runs on x86-64 with leak detection. [Validation history](docs/requirements/history.md) preserves results by revision, including the latest variability failure on a shared host. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware.
 
-The [documentation overview](docs/index.md) links the [CLI guide](docs/guide/getting-started.md), [Rust embedding guide](docs/guide/embedding.md) and [execution architecture](docs/reference/architecture.md).
+[Read the online documentation](https://doiito.github.io/ascent-interpreter/) or browse the [local overview](docs/index.md), [CLI guide](docs/guide/getting-started.md), [Rust embedding guide](docs/guide/embedding.md) and [execution architecture](docs/reference/architecture.md).
 
 ## Linux release downloads
 
