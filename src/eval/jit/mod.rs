@@ -2,6 +2,8 @@
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod asm_codegen;
 mod layout;
+mod segments;
+pub use segments::{SegmentConfig, SegmentStats};
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod packed_helpers;
 pub(crate) mod plan;
@@ -10,7 +12,7 @@ pub mod storage;
 #[cfg(target_arch = "x86_64")]
 mod x64;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use x64::{Entry, JitCompiler};
+pub(crate) use x64::{Entry, JitCompiler, drive_segments};
 #[cfg(target_arch = "aarch64")]
 mod arm64;
 #[cfg(target_arch = "aarch64")]
@@ -34,6 +36,8 @@ pub struct JitTimings {
 /// interpretation (interpreter compared against itself).
 #[derive(Debug, Clone, Default)]
 pub struct JitEngagementStats {
+    /// Segment-level counters, separate from whole-stratum hits.
+    pub segments: SegmentStats,
     /// Number of strata that executed machine code in this run.
     pub compiled_strata: usize,
     /// Executable buffers added to the compiler in this run.
@@ -116,5 +120,36 @@ impl Iterations {
         }
         self.rounds += 1;
         true
+    }
+}
+
+impl JitCompiler {
+    pub(crate) fn segmented(config: SegmentConfig) -> Result<Self, String> {
+        config.validate()?;
+        let mut compiler = Self::new(256);
+        compiler.segments = Some(segments::Cache::new(config));
+        Ok(compiler)
+    }
+}
+
+/// A single phase barrier for both backends. All segments see the same
+/// full/delta selection, and no segment advances the stratum independently.
+fn drive<C, S>(
+    code: &[std::sync::Arc<C>],
+    frame: &mut S,
+    iterations: impl Fn(&S) -> &Iterations,
+    pass: impl Fn(&C, &mut S, bool),
+    advance: impl Fn(&mut S) -> bool,
+) -> Result<(), super::error::EvalError> {
+    let mut recent = false;
+    loop {
+        for segment in code {
+            iterations(frame).check()?;
+            pass(segment, frame, recent);
+        }
+        if !advance(frame) {
+            return iterations(frame).check();
+        }
+        recent = true;
     }
 }

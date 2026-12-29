@@ -72,6 +72,6 @@ pub use error::EvalError;
     feature = "jit-asm",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use jit::{JitEngagementStats, JitTimings};
+pub use jit::{JitEngagementStats, JitTimings, SegmentConfig, SegmentStats};
 pub use relation::{Relation, SourceId};
 pub use value::{DynValue, OrderedFloat, Tuple, Value};

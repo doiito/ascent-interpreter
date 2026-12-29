@@ -40,8 +40,9 @@ case ${1:-local} in
                 ;;
             F05)
                 python3 -B scripts/guard.py
-                test_matrix F05-full --all-features --test runtime --test cli --test optimization
-                test_matrix F05-minimal --no-default-features --test runtime --test cli --test optimization
+                suite=(--test runtime --test cli --test optimization --test segments --test incremental --test production)
+                test_matrix F05-full --all-features "${suite[@]}"
+                test_matrix F05-minimal --no-default-features "${suite[@]}"
                 exit 0
                 ;;
             F06)
@@ -141,6 +142,7 @@ case ${1:-local} in
         "$0" verified
         ASCENT_ASAN_LEAKS=1 scripts/check-asan.sh
         "$0" perf --require-stable --require-quiet --cpu "$ASCENT_PERF_CPU" --baseline "$ASCENT_PERF_BASELINE"
+        python3 -B scripts/segments.py --production-cpu "$ASCENT_PERF_CPU"
         ;;
     *) echo "usage: $0 local | feature F01..F15 | verified | perf [--baseline FILE] | production" >&2; exit 2 ;;
 esac

@@ -4,7 +4,7 @@ Parse and evaluate [Ascent](https://github.com/s-arash/ascent) Datalog rules at 
 
 [doiito/ascent-interpreter](https://github.com/doiito/ascent-interpreter) is maintained independently from its origin, [pterror/ascent-interpreter](https://github.com/pterror/ascent-interpreter). This repository owns its roadmap, tests and releases. The shared history and licensing remain intact. The reference for language comparisons is [Ascent 0.8.1](https://docs.rs/ascent/0.8.1/ascent/).
 
-**Release status.** This is a development candidate. The [current inventory](scripts/targets.tsv) requires 494 full-feature, 355 interpreter-only and 206 ASan integration tests. The two functional inventories run on native x86-64 and ARM64 under QEMU. The sanitizer suite runs on x86-64 with leak detection. [Validation history](docs/requirements/history.md#f15) records the shared-host measurements and their limits. **Production qualification is pending.** The [production gate](docs/requirements/release.md) requires dedicated hardware, a reviewed schema 2 baseline and a matching idle CPU. ARM64 validation here covers QEMU functionality only.
+**Release status.** This is a development candidate. The [current inventory](scripts/targets.tsv) requires 509 full-feature, 357 interpreter-only and 219 ASan integration tests. The two functional inventories run on native x86-64 and ARM64 under QEMU. The sanitizer suite runs on x86-64 with leak detection. [Validation history](docs/requirements/history.md#f05-05) records the shared-host measurements and their limits. **Production qualification is pending.** The [production gate](docs/requirements/release.md) requires dedicated hardware, a reviewed schema 2 baseline and a matching idle CPU. ARM64 validation here covers QEMU functionality only.
 
 [Read the online documentation](https://doiito.github.io/ascent-interpreter/) or browse the [local overview](docs/index.md), [CLI guide](docs/guide/getting-started.md), [Rust embedding guide](docs/guide/embedding.md) and [execution architecture](docs/reference/architecture.md).
 
@@ -94,12 +94,12 @@ This WASI Preview 1 build runs the single-threaded interpreter. Native JIT and m
 ## Changes in this fork
 
 - **Linux x86-64 and AArch64 JIT.** Shared validation and caching, architecture-specific machine code with dynasmrt 5.1.0, sorted intersections, indexed joins and fully bound anti-joins up to eight columns. AArch64 batches output before committing a round. x86-64 retains native projections and AVX2 paths. Invalid integer divisions and shifts skip the affected result. Short-circuiting is preserved.
-- **Cold JIT compilation.** Both backends classify recursive inputs once per cache miss using the entire stratum's writes. x86-64 reuses that classification when choosing an entry and emitting delta variants. Each accepted stratum retains one entry.
+- **Segmented JIT on x86-64 and ARM64.** Both backends use the entire stratum's writes to classify recursive inputs. Large strata can reuse unchanged code segments after a rule edit. All segments advance together once per round. Small strata try a single entry first.
 - **On-demand column indices.** Scans and membership tests avoid building full interpreter column maps. The first lookup builds the requested column. Later writes maintain it. `Relation::indexed_columns()` reports the count, excluding recent rows, deduplication and JIT indices. Lattice value columns stay indexed to preserve replacement order.
 - **Recursive JIT joins.** On x86-64, a linear recursive inner probe can defer full-index updates until its next full pass. A self-join keeps both delta directions. Packed scans protect the outer cursor from variable writes and reload wide-row addresses after possible growth.
 - **Compact and parallel joins.** Eligible interpreted joins over binary i32 relations use contiguous neighbor lists. Workers divide the estimated probe work and can share a single high-degree key while preserving serial result order. Full packed inputs are borrowed directly. The default is one worker.
 - **Predictable fallback.** Unsupported strata run in the interpreter. Use `--jit-stats`, REPL `:jit` or `Engine::jit_stats()` to see the most recent execution, cache hits and rejection reasons. The executed count includes cache hits. Input facts do not inflate rejection counts.
-- **Bounded code reuse.** Independent engines can share a compiler. The default ceiling is 256 cache entries. Once full, it serves existing entries and declines new ones. The x86-64 backend now embeds the tuple set descriptor directly in each relation, eliminating a per-build allocation leak. This cache limit controls entry count only. Tuple storage, indices, compiler metadata and transient results still require a host memory budget.
+- **Bounded code reuse.** Independent engines can share a compiler. The whole-stratum cache accepts 256 entries by default and declines new entries when full. A separate segment cache can evict idle code and defaults to 256 entries and 16 MiB of executable capacity. The x86-64 backend now embeds the tuple set descriptor directly in each relation, eliminating a per-build allocation leak. Tuple storage, indices, compiler metadata and transient results still require a host memory budget.
 - **Sparse updates.** The first incremental batch builds a reverse dependency index. Later batches visit affected layers in dependency order. Additions from sibling producers reach all readers. Rebuilding one branch preserves staged inputs in independent branches.
 - **Recursive joins.** A single recursive rule can reuse the read-only input across iterations. Recent-column lookups are cleared with the corresponding rows and rebuilt before a generic fallback.
 - **Incremental maintenance.** Retractions invalidate stale indices and recompute affected recursive and aggregate results, including relations produced by several rules. Use `run_incremental` with the changed input names and retracted input names.
@@ -111,7 +111,20 @@ This WASI Preview 1 build runs the single-threaded interpreter. Native JIT and m
 
 The interpreter also supports stratified negation, disjunction, generators, lattices with `Dual`, registered custom types and optional Serde integration. See the [compatibility matrix](docs/requirements/ascent-compatibility.md) for exact coverage, aggregate type differences and deferred work. General-purpose parallel execution of arbitrary strata, arbitrary Rust expressions, arbitrary host macros and external BYODS storage are outside the current contract.
 
-### Paired JIT and interpreter measurements
+### Segmented JIT measurements
+
+On a shared x86-64 host, 100 samples per case compared the default compiler with the whole-stratum compiler in the same binary. A single constant edit reused three of four segments at 128 rules and 15 of 16 at 512 rules.
+
+| Recursive rules | Median preparation after edit, whole → default | Median warm evaluation, whole → default |
+| --- | --- | --- |
+| 128 | 354.60 → 89.25 µs | 1,269.40 → 186.25 µs |
+| 512 | 1,894.75 → 230.25 µs | 726.25 → 734.20 µs |
+
+The 128-rule evaluation also benefits from a different scan strategy. Four compilation workers increased cold latency on both workloads, so parallel compilation is opt-in. A 32-rule control retained one entry and took 0.88% longer on warm runs. The [full results](docs/requirements/history.md#f05-05) include dispersion and the initial regression. Both architectures executed 3,072 recursive rules in 96 segments with zero fallback. ARM64 results cover functionality under QEMU.
+
+**The full performance comparison failed.** Against [4082cb8](https://github.com/doiito/ascent-interpreter/commit/4082cb8ea93f2d1379ceecda967f29887238e040), interpreted closure was 44.07% slower in the initial run. Reversing execution order produced mixed results (+11.74% on CPU 15 and −13.10% on CPU 18). The reference varied by more than 17% on both CPUs. The [repeat measurements](docs/requirements/history.md#闭包解释复核) leave the original failure open for dedicated-host testing.
+
+### Earlier F14 JIT and interpreter measurements
 
 A diagnostic run against [47c9519](https://github.com/doiito/ascent-interpreter/commit/47c95193a7be957b80993065cd1e63ef70fbe1b6) used the same logical CPU and 20 samples per case. Times include fresh engine creation and input loading. Negative changes mean lower median times.
 
@@ -221,7 +234,37 @@ Try the [shared input example](examples/shared.dl) from the source tree or an ex
 
 Use `target/release/ascent-interpreter` when building from source. The profile shows `parallel_strata=4`, `adjacency_builds=1 adjacency_reuses=3 snapshot_reuses=6` and `pruned_probes=4084`. The file contains all relations, including the six pairs in `less`.
 
-`cargo bench --locked --offline --bench scaling` records end-to-end evaluation times for four independent joins. It also measures compilation and finalized instruction bytes for recursive layers of 8, 32 and 128 rules. JIT profiling reports `emitted_code_bytes` on both backends. A cache hit emits zero new bytes. [The design](docs/requirements/extension-design.md) explains why per-segment caching remains a candidate.
+`cargo bench --locked --offline --bench scaling` measures four independent joins and the single-entry baseline for 8, 32 and 128 recursive rules.
+
+### Reusing JIT code after a rule edit
+
+With `--jit` or `Engine::enable_jit()`, eligible strata of 128 or more rules use segments of up to 32 complete rules. A smaller stratum can also split if its single entry exceeds 512 KiB. A segment that exceeds this limit is retried at a smaller width. If any segment cannot be admitted, the entire stratum runs in the interpreter. Execution errors still propagate.
+
+Try the controls on the small paths example by forcing a width of one. Both commands produce the same six reachable pairs.
+
+```bash
+target/release/ascent-interpreter --jit-stats --profile --jit-segment-rules 1 --jit-workers 2 examples/paths.dl
+target/release/ascent-interpreter --jit-stats --no-segments examples/paths.dl
+```
+
+`--jit-segment-rules N` sets both the threshold and maximum width to N (1–256). `--jit-workers N` allows 1–32 workers to compile missing segments. The default is one. Workers never execute the rules. `--no-segments` restores the original whole-stratum compiler and conflicts with the two tuning flags. All three options enable JIT.
+
+Keep a shared compiler across runs to reuse code. The default segment cache evicts idle entries at 256 segments or 16 MiB of executable buffer capacity. Its limits exclude the separate 256-entry whole-stratum cache, temporary assembly buffers, indices and relation data.
+
+```rust
+use ascent_interpreter::eval::{SegmentConfig, SharedJitCompiler};
+
+let compiler = SharedJitCompiler::with_segments(SegmentConfig {
+    workers: 2,
+    max_code_bytes: 8 * 1024 * 1024,
+    ..Default::default()
+}).unwrap();
+// Call engine.set_jit_compiler(compiler.clone()) on each engine.
+```
+
+`--jit-stats` reports segment hits, compilations, splits, evictions, rejections, peak compilation workers and resident capacity. With `--profile`, `emitted_code_bytes` counts newly admitted instructions. A fully cached stratum emits zero bytes. A partial hit reuses instructions without counting as a whole-stratum hit.
+
+Run `cargo bench --locked --offline --bench segments` to compare cold, single-edit and warm runs over 100 samples per case. In its CSV, worker count 0 selects the whole-stratum control. `python3 -B scripts/segments.py` builds the same benchmark, checks all 2,400 samples and saves the raw CSV and a JSON summary under `target/measurements`. The 128-rule test reuses three of four segments after changing a single constant. See the [cache design](docs/requirements/extension-design.md) and [validation record](docs/requirements/history.md#f05-05).
 
 On the [shared-host measurements](docs/requirements/history.md#跨层与大层), four-worker evaluation of the two filtered workloads took 56% and 47% less time than the previous revision with four workers. One worker was fastest on both optimized workloads. Start with the default and measure your own data. The first 64-stratum full rerun exceeded the regression limit. Four follow-up comparisons did not reproduce it. Production qualification remains pending.
 

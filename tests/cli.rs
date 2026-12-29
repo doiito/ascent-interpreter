@@ -237,3 +237,52 @@ fn explicit_extensions_control_cli_and_repl() {
         assert!(run.stdout.is_empty());
     }
 }
+
+#[test]
+fn segment_controls_preserve_outputs_and_diagnostics() {
+    for args in [
+        &["--jit-workers", "33"][..],
+        &["--jit-segment-rules", "0"],
+        &["--jit-segment-rules", "257"],
+        &["--no-segments", "--jit-workers", "2"],
+    ] {
+        let out = cli(args, "");
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+    let split = cli(
+        &[
+            "--jit-stats",
+            "--jit-segment-rules",
+            "1",
+            "--jit-workers",
+            "2",
+            "examples/paths.dl",
+        ],
+        "",
+    );
+    let whole = cli(&["--jit-stats", "--no-segments", "examples/paths.dl"], "");
+    if cfg!(all(
+        feature = "jit-asm",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        assert!(split.status.success() && whole.status.success());
+        assert_eq!(split.stdout, whole.stdout);
+        let diagnostics = String::from_utf8_lossy(&split.stderr);
+        assert!(diagnostics.contains("segmented_strata=2"), "{diagnostics}");
+        assert!(diagnostics.contains("segments_compiled=2"));
+        let session = cli(
+            &["--jit-segment-rules", "1", "--jit-workers", "2"],
+            "relation a(i32);\nrelation b(i32);\na(1);\nb(x) <-- a(x);\na(2);\n:jit\n:quit\n",
+        );
+        assert!(session.status.success());
+        let report = String::from_utf8_lossy(&session.stderr);
+        assert!(
+            report.contains("segment_hits=1 segments_compiled=0"),
+            "{report}"
+        );
+        assert!(!String::from_utf8_lossy(&whole.stderr).contains("segmented_strata="));
+    } else {
+        assert!(!split.status.success() && !whole.status.success());
+    }
+}

@@ -1,5 +1,5 @@
 //! AAPCS64 stratum execution. Each invocation owns its cursors and output buffers.
-use super::{JitEngagementStats, plan};
+use super::{JitEngagementStats, plan, segments};
 use crate::eval::compiled::{CAggArg, CRule};
 use crate::eval::error::EvalError;
 use crate::eval::jit_index::{JitDedupTable, jit_dedup_hash};
@@ -13,6 +13,7 @@ mod emit;
 
 pub(crate) struct JitCompiler {
     cache_limit: usize,
+    pub(super) segments: Option<segments::Cache<emit::Code>>,
     code: FxHashMap<(usize, plan::Signature), Arc<emit::Code>>,
 }
 
@@ -24,10 +25,39 @@ impl std::fmt::Debug for JitCompiler {
     }
 }
 
+impl segments::Instructions for emit::Code {
+    fn bytes(&self) -> usize {
+        self.code_len()
+    }
+    fn capacity(&self) -> usize {
+        self.buffer_capacity()
+    }
+}
+
+enum Entry {
+    Single(Arc<emit::Code>),
+    Segments(Vec<Arc<emit::Code>>),
+}
+
+fn schema<'a>(
+    groups: &'a [plan::Rule],
+    relations: &'a FxHashMap<String, Relation>,
+) -> FxHashMap<&'a str, &'a [PackedType]> {
+    groups
+        .iter()
+        .flat_map(|r| &r.clauses)
+        .map(|clause| {
+            let name = clause.relation.as_str();
+            (name, packed(relations, name).col_types.as_slice())
+        })
+        .collect()
+}
+
 impl JitCompiler {
     pub fn new(cache_limit: usize) -> Self {
         Self {
             cache_limit,
+            segments: None,
             code: FxHashMap::default(),
         }
     }
@@ -39,23 +69,70 @@ impl JitCompiler {
         groups: &[plan::Rule],
         vars: usize,
         relations: &FxHashMap<String, Relation>,
-    ) -> Result<(Arc<emit::Code>, bool), String> {
+        stats: &mut JitEngagementStats,
+    ) -> Result<(Entry, bool), String> {
         if vars > 10_000 {
             return Err("too many variables".into());
         }
 
+        let split = self
+            .segments
+            .as_ref()
+            .is_some_and(|cache| cache.prefer_segments(index, rules));
+        if !split {
+            let result = self.whole(index, rules, groups, vars, relations);
+            if self.segments.is_none()
+                || rules.len() < 2
+                || !matches!(&result, Err(reason) if reason == "stratum code exceeds branch budget")
+            {
+                return result;
+            }
+            stats.segments.splits += 1;
+        }
+        let cache = self.segments.as_mut().ok_or("segment cache unavailable")?;
+        let columns = schema(groups, relations);
+        let recursive = plan::recursive_inputs(groups);
+        let input = segments::Input {
+            stratum: index,
+            native: false,
+            vars,
+            rules,
+            groups,
+            recursive: &recursive,
+            relations,
+        };
+        let batch = cache.prepare(input, stats, &|base, data, flags| {
+            emit::compile(data, vars, &columns, flags, Some(base))
+        })?;
+        Ok((Entry::Segments(batch.code), batch.hit))
+    }
+
+    fn whole(
+        &mut self,
+        index: usize,
+        rules: &[&CRule],
+        groups: &[plan::Rule],
+        vars: usize,
+        relations: &FxHashMap<String, Relation>,
+    ) -> Result<(Entry, bool), String> {
         let mut signature = plan::Signature::new(rules, vars);
         signature.add_schema(rules, relations);
         let key = (index, signature);
         if let Some(code) = self.code.get(&key) {
-            return Ok((Arc::clone(code), true));
+            return Ok((Entry::Single(Arc::clone(code)), true));
         }
         if self.code.len() >= self.cache_limit {
             return Err("JIT cache limit reached".into());
         }
-        let code = Arc::new(emit::compile(groups, vars, relations)?);
+        let code = Arc::new(emit::compile(
+            groups,
+            vars,
+            &schema(groups, relations),
+            &plan::recursive_inputs(groups),
+            None,
+        )?);
         self.code.insert(key, Arc::clone(&code));
-        Ok((code, false))
+        Ok((Entry::Single(code), false))
     }
 }
 
@@ -73,12 +150,12 @@ pub(crate) fn run(
     let (code, groups) = {
         let mut jit = compiler.lock().unwrap_or_else(|error| error.into_inner());
         let result = prepared.and_then(|groups| {
-            let code = jit.compile(index, rules, &groups, vars, relations)?;
+            let code = jit.compile(index, rules, &groups, vars, relations, stats)?;
             Ok((code, groups))
         });
         match result {
             Ok(((code, hit), groups)) => {
-                if !hit {
+                if !hit && let Entry::Single(code) = &code {
                     stats.emitted_buffers += 1;
                     stats.emitted_code_bytes += code.code_len();
                 }
@@ -123,7 +200,19 @@ pub(crate) fn run(
         stats.timings.as_mut().unwrap().setup += start.elapsed();
     }
     let execute = stats.clock();
-    code.run(&mut frame);
+    match code {
+        Entry::Single(code) => code.run(&mut frame),
+        Entry::Segments(code) => {
+            stats.segments.strata += 1;
+            super::drive(
+                &code,
+                &mut frame,
+                |f| &f.iterations,
+                |segment, f, recent| segment.pass(f, recent),
+                |f| advance(f, 0),
+            )?;
+        }
+    }
     if let Some(start) = execute {
         stats.timings.as_mut().unwrap().execute += start.elapsed();
     }

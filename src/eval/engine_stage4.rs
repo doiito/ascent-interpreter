@@ -1,5 +1,35 @@
 #![allow(unsafe_code)]
 use super::*;
+#[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+impl StratumStage4Runtime {
+    // One extra scratch slot for all evictable plans. A matching slot alone
+    // never authorizes reuse. Weak references prevent address recycling.
+    fn slot(key: (usize, u64)) -> (usize, u64) {
+        if key.1 == u64::MAX {
+            (usize::MAX, u64::MAX)
+        } else {
+            key
+        }
+    }
+
+    fn matches(&self, key: (usize, u64), entry: &crate::eval::jit::Entry) -> bool {
+        if self.pool_key != key {
+            return false;
+        }
+        match entry {
+            crate::eval::jit::Entry::Segmented { code, .. } => {
+                self.segment_layout.len() == code.len()
+                    && self
+                        .segment_layout
+                        .iter()
+                        .zip(code)
+                        .all(|(old, new)| std::ptr::eq(old.as_ptr(), std::sync::Arc::as_ptr(new)))
+            }
+            _ => self.segment_layout.is_empty(),
+        }
+    }
+}
+
 impl Engine {
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(super) fn try_run_stratum_stage4(
@@ -70,7 +100,14 @@ impl Engine {
             };
             let mut jit = jit_cell.lock().unwrap_or_else(|e| e.into_inner());
             let before = jit.asm_buffers.len();
-            let result = jit.compile(stratum_key, self.var_count, rules, &intern_cmps);
+            let result = jit.compile(
+                stratum_key,
+                self.var_count,
+                rules,
+                &intern_cmps,
+                &self.relations,
+                &mut self.jit_stats,
+            );
             self.jit_stats.emitted_buffers += jit.asm_buffers.len() - before;
             for entry in &jit.asm_buffers[before..] {
                 self.jit_stats.emitted_code_bytes += entry.code_len();
@@ -136,12 +173,12 @@ impl Engine {
             if let Some(Relation::Packed(ps)) = self.relations.get_mut(name) {
                 ps.jit_is_edb = !heads.contains(name);
                 ps.jit_is_sink = false;
-                if matches!(functions, Entry::Packed(_)) {
+                if !functions.native() {
                     ps.prepare_probes(cols, recent_only != Some(name));
                 }
             }
         }
-        let mut native = if matches!(functions, Entry::Native(_)) {
+        let mut native = if functions.native() {
             let Some(runtime) = self.build_stratum_stage4_native_runtime(rules) else {
                 self.jit_stats
                     .fallback(stratum_key, "native context unavailable".into());
@@ -153,7 +190,7 @@ impl Engine {
             if self
                 .stratum_stage4_cache
                 .get(&stratum_key)
-                .is_some_and(|rt| rt.pool_key != pool_key)
+                .is_some_and(|rt| !rt.matches(pool_key, &functions))
             {
                 self.stratum_stage4_cache.remove(&stratum_key);
             }
@@ -185,12 +222,14 @@ impl Engine {
                     // repopulate in-place (pointer writes only, zero allocations).
                     // Use pool_key (includes fingerprint) so we never recycle a runtime from
                     // a structurally different stratum of another program.
-                    jit.stratum_runtime_pool.remove(&pool_key)
+                    jit.stratum_runtime_pool
+                        .remove(&StratumStage4Runtime::slot(pool_key))
                 } else {
                     None
                 };
 
                 let runtime = if let Some(mut rt) = pool_runtime
+                    && rt.matches(pool_key, &functions)
                     && self.repopulate_runtime(&mut rt)
                 {
                     // Pool hit: pointer writes only, zero allocations.
@@ -198,7 +237,13 @@ impl Engine {
                 } else {
                     // Pool miss or non-repopulatable (native path): build fresh.
                     match self.build_stratum_stage4_runtime(rules, pool_key) {
-                        Some(r) => r,
+                        Some(mut r) => {
+                            if let crate::eval::jit::Entry::Segmented { code, .. } = &functions {
+                                r.segment_layout =
+                                    code.iter().map(std::sync::Arc::downgrade).collect();
+                            }
+                            r
+                        }
                         None => {
                             self.jit_stats
                                 .fallback(stratum_key, "stage4 runtime construction failed".into());
@@ -263,6 +308,51 @@ impl Engine {
         self.jit_stats.executed(hit);
         self.timer.check()?;
         match functions {
+            Entry::Segmented {
+                native: is_native,
+                code,
+            } => {
+                use crate::eval::jit::{Iterations, drive_segments, packed_helpers};
+                self.jit_stats.segments.strata += 1;
+                if is_native {
+                    let ctx = native
+                        .as_mut()
+                        .expect("segmented native context")
+                        .ctx
+                        .as_mut();
+                    ctx.iterations = Iterations::new(self.max_iterations, true, self.timer);
+                    // SAFETY: The complete native frame owns its aligned descriptors.
+                    // Refresh once before the full pass, just like the monolithic entry.
+                    unsafe { packed_helpers::jit_advance_native(ctx) };
+                    // SAFETY: All pinned entries use the same native layout. The
+                    // exclusive boxed context outlives every segment and barrier.
+                    unsafe {
+                        drive_segments(
+                            &code,
+                            ctx,
+                            |c| &c.iterations,
+                            packed_helpers::jit_advance_native,
+                        )
+                    }?;
+                } else {
+                    let runtime = self
+                        .stratum_stage4_cache
+                        .get_mut(&stratum_key)
+                        .expect("segmented packed context");
+                    let ctx = runtime.stage4_ctx.as_mut();
+                    ctx.iterations = Iterations::new(self.max_iterations, false, self.timer);
+                    // SAFETY: The packed frame is rebuilt for this exact invocation.
+                    // Pointers are rebound at each barrier before the next phase.
+                    unsafe {
+                        drive_segments(
+                            &code,
+                            ctx,
+                            |c| &c.iterations,
+                            packed_helpers::jit_stratum_advance_s4,
+                        )
+                    }?;
+                }
+            }
             Entry::Native(native_fn) => {
                 let native_runtime = native.as_mut().expect("matching native context");
                 // The native fn takes *mut StratumStage4NativeCtx, but StratumStage4Fn
@@ -607,6 +697,7 @@ impl Engine {
         };
         Some(StratumStage4Runtime {
             pool_key,
+            segment_layout: Vec::new(),
             stage4_ctx,
             _per_rule_clause_rels: per_rule_clause_rels,
             _per_rule_head_rels: per_rule_head_rels,
@@ -1031,10 +1122,8 @@ impl Drop for Engine {
             && let Ok(mut jit) = jit_cell.lock()
         {
             for (_stratum_key, runtime) in self.stratum_stage4_cache.drain() {
-                // Use the runtime's pool_key (includes fingerprint) so the pool never
-                // hands a runtime to an engine with a different program's stratum structure.
-                let pool_key = runtime.pool_key;
-                jit.stratum_runtime_pool.entry(pool_key).or_insert(runtime);
+                let slot = StratumStage4Runtime::slot(runtime.pool_key);
+                jit.stratum_runtime_pool.entry(slot).or_insert(runtime);
             }
         }
     }

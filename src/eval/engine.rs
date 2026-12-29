@@ -425,6 +425,8 @@ pub(crate) struct StratumStage4Runtime {
     /// Key under which this runtime is stored in `stratum_runtime_pool`.
     /// Includes the stratum fingerprint so pool lookups match only structurally identical strata.
     pool_key: (usize, u64),
+    // Weak identities cannot keep an evicted executable mapping alive.
+    segment_layout: Vec<std::sync::Weak<crate::eval::jit::asm_codegen::AsmStratum>>,
     stage4_ctx: Box<crate::eval::jit::packed_helpers::StratumStage4Ctx>,
     _per_rule_clause_rels: Vec<Box<[*const crate::eval::specialized::PackedStorage]>>,
     _per_rule_head_rels: Vec<Box<[*mut crate::eval::specialized::PackedStorage]>>,
@@ -548,7 +550,16 @@ pub struct SharedJitCompiler(Arc<Mutex<crate::eval::jit::JitCompiler>>);
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl SharedJitCompiler {
-    /// Create a compiler with at most `limit` cached stratum entries. Once
+    /// Use single entries for small strata and a bounded segment cache for large ones.
+    /// The independent small-stratum cache retains up to 256 whole entries.
+    pub fn with_segments(config: crate::eval::jit::SegmentConfig) -> Result<Self, String> {
+        Ok(Self(Arc::new(Mutex::new(
+            crate::eval::jit::JitCompiler::segmented(config)?,
+        ))))
+    }
+
+    /// Create a single-entry-per-stratum compiler without segmentation.
+    /// Retain at most `limit` cached stratum entries. Once
     /// full, cached programs keep running and new shapes use the interpreter.
     /// Dropping every handle and attached engine releases executable memory.
     /// This limit counts entries, not bytes of relation or projection data.
@@ -619,7 +630,10 @@ impl Engine {
     ))]
     pub fn enable_jit(&mut self) -> Result<(), crate::eval::error::EvalError> {
         if self.jit.is_none() {
-            self.set_jit_compiler(SharedJitCompiler::with_cache_limit(256));
+            self.set_jit_compiler(
+                SharedJitCompiler::with_segments(Default::default())
+                    .expect("valid default segment configuration"),
+            );
         }
         Ok(())
     }
@@ -1057,7 +1071,7 @@ impl Engine {
         self.timer.check()?;
         for &name in &rebuild {
             if let Some(rel) = self.relations.get_mut(name) {
-                rel.clear();
+                rel.clear_derived();
             }
         }
         if !rebuild.is_empty() {

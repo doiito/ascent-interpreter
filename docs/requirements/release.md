@@ -19,7 +19,7 @@ F13 先执行 `rustup target add wasm32-wasip1` 并安装支持 Preview 1 的 No
 | `scripts/check.sh feature F02` | CLI、撤销和增量回归 |
 | `scripts/check.sh feature F03` | 并发缓存、输出边界、撤销循环和确定性差分失败 |
 | `scripts/check.sh feature F04` | 上游版本不符、覆盖矩阵缺行、证据函数在对应模式未运行或未通过 |
-| `scripts/check.sh feature F05` | runtime、optimization 和 cli 任一模式清单或执行证据缺失，聚合、计划复用和计时回归 |
+| `scripts/check.sh feature F05` | runtime、optimization、cli、segments、incremental、production 清单或执行证据缺失，聚合、计时、局部命中、淘汰、差量、并发和回退回归 |
 | `scripts/check.sh feature F06` | 缺少 QEMU、执行器版本不符、严格交叉检查失败，或 ARM64 功能清单不完整 |
 | `scripts/check.sh feature F07` | 稳定性判定、单入口计数、投影失效、互递归传播、分区合并顺序或容量回退失败 |
 | `scripts/check.sh feature F08` | 最近行失效、多生产者差量、独立分支隔离、缓存计数、容量回退或同核预检失败 |
@@ -36,9 +36,14 @@ F13 先执行 `rustup target add wasm32-wasip1` 并安装支持 Preview 1 的 No
 | `scripts/check.sh perf` | 缺少新样本、值非法、热 JIT 中位数不低于解释器、提供基线时任一受控项超过预算 |
 | `scripts/check.sh production` | 未指定逻辑 CPU 或审核基线或本机 verified、含泄漏检查的 ASan、同核空闲检查、基线对比任一失败 |
 
-F01 至 F03 的专项命令用于定位，不能替代全量清单。实际执行数量来自测试进程摘要。F04 至 F08、F10、F12 至 F15 还校验具体函数名与测试进程输出。全功能要求原生计时器用例，纯解释器构建保留同套件中的其他测试。仅 F05-05 尚处于候选阶段，只检查跟踪完整性。
+F01 至 F03 的专项命令用于定位，不能替代全量清单。实际执行数量来自测试进程摘要。F04 至 F08、F10、F12 至 F15 还校验具体函数名与测试进程输出。全功能要求原生计时器用例，纯解释器构建保留同套件中的其他测试。F05-05 与 01 至 08 子项均要求实跑证据。
 
 ## 性能与资源
+
+F05-05 的 `python3 -B scripts/segments.py` 使用锁定离线构建，核验 2400 个样本、实际接管、回退、缓存状态和输出。CI 在 `checks-x86_64` 中保存 `segments.csv` 和 `segments.json`，共享机器上的时间指标只作诊断。缺行、重复、未接管、错误结果和统计不符均阻断 CI。环境配置见[扩展方案](extension-design.md#f05-05)。
+
+生产门禁完成既有基线比较后，以同一 CPU 重新验证空闲状态，再限制分段基准的亲和性。整层对照与默认策略各 100 次，要求 32 条的热运行中位耗时增幅不超过 3%，128、512 条不超过 5%。128 条改一条常量命中至少四段中的三段，准备时间中位数最多为对照的一半。以上时间项双方相对中位绝对偏差均不超过 10%。四线程只检查功能和采样完整性，固定单核上的数据不用于判断多核收益。保留每次的 `target/measurements` 子目录。
+
 
 格式版本 2 共十项，旧基线必须重新采集。两个图工作负载分别测量解释器、冷 JIT、热 JIT 和参考宏。闭包输入为 100 节点链，三角形为 20 节点有序完全图。快速检查每项预热 1 秒，目标测量时间 2 秒。稳定性检查分别为 2 秒和 5 秒，均取 20 个样本，以每次运行纳秒中位数对比。解释、冷启动、热启动均含新引擎和事实插入，输入已解析。热路径预先编译并共享编译器。预热时核对机器码接管层数与输出行数。另用 64 条独立规则测量同一引擎全量重跑和单输入撤销替换后的增量重算。后两项在计时前构建引擎，计时后检查变更和未变更输出。
 
@@ -55,7 +60,7 @@ F07-05 要求测量脚本在目标目录所在文件系统写完临时文件再�
 
 技术比较可用 `--reference-binary` 指向可信旧版的独立 Criterion 可执行文件，逐项先跑旧版再跑候选。每次测量在 `target/measurements` 的独立目录保存原始文件与逐项报告。对每个样本先用耗时除以迭代数，再计算中位绝对偏差与中位数的比值及最近秩 P95。P95 描述样本均值的分布，不能当作单请求尾延迟。调度数据包括每个子进程的墙钟、CPU 时间及非自愿上下文切换次数。严格比较拒绝旧版缺失分布或采样配置的报告。失败后只写带时间戳的失败报告，禁止自动重试选取最佳成绩。
 
-诊断版对 internal、jit、production、ascent_v081、runtime、optimization、review 和 extensions 八套测试核验实际执行清单，在独立目录保留带时间戳的日志。使用单独的 Rust nightly 和 target 目录，不交付其二进制。设置 `ASCENT_ASAN_LEAKS=0` 只供定位，production 强制启用泄漏检查。ASan 无法给动态生成的每条汇编指令插桩，须搭配原生差分测试和进程异常检查。
+诊断版对 internal、jit、production、ascent_v081、runtime、optimization、review、extensions 和 segments 九套测试核验实际执行清单，在独立目录保留带时间戳的日志。使用单独的 Rust nightly 和 target 目录，不交付其二进制。设置 `ASCENT_ASAN_LEAKS=0` 只供定位，production 强制启用泄漏检查。ASan 无法给动态生成的每条汇编指令插桩，须搭配原生差分测试和进程异常检查。
 
 ## GitHub 版本交付
 

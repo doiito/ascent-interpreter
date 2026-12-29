@@ -65,7 +65,7 @@ test -z "$(git status --porcelain)" &&
 
 [Release](https://github.com/doiito/ascent-interpreter/blob/master/.github/workflows/release.yml) 通过[可复用工作流](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)调用同一提交的 CI。x86-64 执行源策略、格式、四种 Clippy 配置、测试清单、文档和快速性能检查。ARM64 执行交叉 Clippy、全功能及最小功能清单。单独的 nightly ASan 作业执行泄漏检查。每个原生或交叉构建任务限 60 分钟，诊断任务限 45 分钟。Rust 1.98.1、两项编译并发、GCC 与 G++ 14.2.0，依赖按锁文件预取后离线构建。托管 ARM64 使用 Ubuntu 交叉编译驱动和 Rust 自带的 musl 库，本地严格交叉门禁使用 musl GCC。
 
-两个构建任务各自检查归档内的 ELF 和可执行权限，运行解释器、JIT 并对照完整输出。组装任务只读归档成员，核对两包的提交、文档、示例和构建记录并生成校验和。写入任务重新验证整套附件，不执行下载的二进制。版本标签触发的首次发布使用 [gh release create](https://cli.github.com/manual/gh_release_create) 的已有标签检查和自动说明，先创建草稿、上传文件再公开。带预发布后缀的版本自动标为 prerelease，排除 Latest。已有公开版本只使用[无覆盖上传](https://cli.github.com/manual/gh_release_upload)，结束时核对远端三个摘要。工作流只用仓库临时令牌，不需要个人令牌。
+两个构建任务各自检查归档内的 ELF 和可执行权限，运行解释器、JIT 并对照完整输出。还会临时生成 128 条互递归规则，对比单入口和两线程编译四段的完整输出，核验同一层的实际接管与零回退。组装任务只读归档成员，核对两包的提交、文档、示例和构建记录并生成校验和。写入任务重新验证整套附件，不执行下载的二进制。版本标签触发的首次发布使用 [gh release create](https://cli.github.com/manual/gh_release_create) 的已有标签检查和自动说明，先创建草稿、上传文件再公开。带预发布后缀的版本自动标为 prerelease，排除 Latest。已有公开版本只使用[无覆盖上传](https://cli.github.com/manual/gh_release_upload)，结束时核对远端三个摘要。工作流只用仓库临时令牌，不需要个人令牌。
 
 ## 失败恢复与回滚
 

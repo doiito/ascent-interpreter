@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guard
 import performance
+import segments
 import wasi
 
 
@@ -21,6 +22,31 @@ class GateTests(unittest.TestCase):
         self.base["median_ns"]["plan_reuse/64"] = dict(full=20, incremental=10)
         self.now = copy.deepcopy(self.base)
         self.samples = next(iter(self.now["median_ns"].values()))
+
+    def test_segment_samples_and_production_limits(self):
+        rows = []
+        for size, modes in segments.MODES.items():
+            for workers in modes:
+                n = size // 32 if size >= 128 and workers else 0
+                for case in segments.CASES:
+                    changed = n if case == "cold" else int(case == "edit" and n > 0)
+                    for sample in range(100):
+                        rows.append(dict(rules=size, workers=workers, case=case, sample=sample,
+                                         emitted_bytes=0 if case == "hot" else 100,
+                                         reused_bytes=100 if n > changed else 0, hits=n - changed,
+                                         compiled=changed, parallel=min(workers, changed),
+                                         entries=n + int(n > 0 and case != "cold"), elapsed_ns=200,
+                                         prepare_ns=50 if case == "edit" and n else 100,
+                                         setup_ns=20, execute_ns=30))
+        report = segments.summarize(rows)
+        self.assertFalse(segments.regressions(report))
+        report["128/1/edit/prepare_ns"]["median_ns"] = 51
+        report["32/1/hot/elapsed_ns"]["median_ns"] = 207
+        report["512/0/hot/elapsed_ns"]["relative_mad"] = 0.11
+        self.assertEqual(len(segments.regressions(report)), 3)
+        for broken in (rows[:-1], rows + rows[-1:], rows[:-1] + [dict(rows[-1], hits=0)]):
+            with self.assertRaises(ValueError):
+                segments.summarize(broken)
 
     def test_atomic_performance_reports(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -74,10 +100,11 @@ class GateTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     guard.check_output({"jit": (1, 0)}, path, False)
 
-    def test_matrix_rejects_stale_evidence_and_missing_candidate(self):
+    def test_matrix_rejects_stale_evidence_and_missing_segment(self):
         text = Path("docs/requirements/ascent-compatibility.md").read_text()
         for broken in (text.replace("included_source_matches_macro", "missing_test"),
                        text.replace("F05-06", "F05-01"),
+                       text.replace("F05-05-07", "F05-05-09"),
                        text.replace("F04-09", "F04-08")):
             with self.assertRaises(SystemExit):
                 guard.matrix_evidence(guard.inventory(), broken)

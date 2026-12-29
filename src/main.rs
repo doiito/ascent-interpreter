@@ -19,6 +19,9 @@ const USAGE: &str = "Usage: ascent-interpreter [options] [--] [file]
 With no file, start an interactive REPL.
   --jit                 Enable native compilation for eligible strata
   --jit-stats           Enable JIT and print execution statistics to stderr
+  --jit-workers N       Compile independent segments with 1 to 32 workers
+  --jit-segment-rules N Segment strata of N or more rules into groups of at most N (1 to 256)
+  --no-segments         Use the original whole-stratum JIT
   --profile             Print per-stratum and interpreted rule timings to stderr
   --layer-workers N     Run independent interpreted joins across strata (1 to 32)
   --join-workers N      Use 1 to 32 workers for eligible interpreted joins (default 1)
@@ -35,6 +38,9 @@ With no file, start an interactive REPL.
 struct Options {
     jit: bool,
     stats: bool,
+    jit_workers: Option<usize>,
+    segment_rules: Option<usize>,
+    no_segments: bool,
     profile: bool,
     workers: Option<usize>,
     layer_workers: Option<usize>,
@@ -61,8 +67,27 @@ impl Options {
             feature = "jit-asm",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if self.jit {
-            engine.enable_jit()?;
+        // A REPL session updates the existing engine. Preserve its cache
+        // when the command line selects a custom compiler configuration.
+        if self.jit && engine.share_jit_compiler().is_none() {
+            use ascent_interpreter::eval::{EvalError, SegmentConfig, SharedJitCompiler};
+            if self.no_segments {
+                engine.set_jit_compiler(SharedJitCompiler::with_cache_limit(256));
+            } else if self.jit_workers.is_some() || self.segment_rules.is_some() {
+                let mut config = SegmentConfig {
+                    workers: self.jit_workers.unwrap_or(1),
+                    ..Default::default()
+                };
+                if let Some(n) = self.segment_rules {
+                    config.min_rules = n;
+                    config.rules_per_segment = n;
+                }
+                engine.set_jit_compiler(
+                    SharedJitCompiler::with_segments(config).map_err(EvalError::Jit)?,
+                );
+            } else {
+                engine.enable_jit()?;
+            }
         }
         if let Some(limit) = self.limit {
             engine.set_max_iterations(limit);
@@ -168,6 +193,17 @@ impl Options {
                     times.execute.as_nanos()
                 );
             }
+            let s = stats.segments;
+            if s.strata + s.rejected > 0 {
+                eprintln!(
+                    "  segmented_strata={} segment_hits={} segments_compiled={} segment_evictions={} segment_rejections={} segment_splits={} compile_workers={}",
+                    s.strata, s.hits, s.compiled, s.evictions, s.rejected, s.splits, s.peak_workers
+                );
+                eprintln!(
+                    "  segment_cache_entries={} segment_cache_bytes={} reused_code_bytes={}",
+                    s.resident_entries, s.resident_bytes, s.reused_bytes
+                );
+            }
             for (index, reason) in stats.fallback_strata {
                 eprintln!("  stratum {index}: {reason}");
             }
@@ -204,6 +240,28 @@ fn main() {
                 "--jit" | "--jit-stats" => {
                     opts.jit = true;
                     opts.stats |= arg == "--jit-stats";
+                    continue;
+                }
+                "--no-segments" => {
+                    opts.jit = true;
+                    opts.no_segments = true;
+                    continue;
+                }
+                "--jit-workers" | "--jit-segment-rules" => {
+                    let max = if arg == "--jit-workers" { 32 } else { 256 };
+                    let Some(n) = args
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|v| (1..=max).contains(v))
+                    else {
+                        usage_error(&format!("{arg} requires a value from 1 to {max}"));
+                    };
+                    opts.jit = true;
+                    if arg == "--jit-workers" {
+                        opts.jit_workers = Some(n);
+                    } else {
+                        opts.segment_rules = Some(n);
+                    }
                     continue;
                 }
                 "--profile" => {
@@ -261,6 +319,9 @@ fn main() {
         if path.replace(arg).is_some() {
             usage_error("only one file may be specified");
         }
+    }
+    if opts.no_segments && (opts.jit_workers.is_some() || opts.segment_rules.is_some()) {
+        usage_error("--no-segments conflicts with segment options");
     }
     if opts.jit
         && !cfg!(all(

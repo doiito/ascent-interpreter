@@ -65,3 +65,8 @@ harness = false
 name = "scaling"
 harness = false
 required-features = ["jit-asm"]
+
+[[bench]]
+name = "segments"
+harness = false
+required-features = ["jit-asm"]

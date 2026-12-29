@@ -326,7 +326,27 @@ engine2.run()?;
 engine2.materialize();
 ```
 
-The default cache holds up to 256 stratum entries. Use `SharedJitCompiler::with_cache_limit(n)` to choose a different bound, then attach it with `set_jit_compiler()`. Once full, the cache still serves hits and new shapes fall back to the interpreter. Capacity counts entries. Tuple data, sorted projections and interned values need separate memory planning.
+`enable_jit()` uses two independent caches. Up to 256 whole-stratum entries serve small strata. From 128 rules, the default compiler groups up to 32 rules per segment. Entries that exceed 512 KiB can also split. Up to 256 segments share 16 MiB of executable buffer capacity. Only idle segments can be evicted. Temporary buffers, data and other caches use additional memory.
+
+```rust
+use ascent_interpreter::eval::{SegmentConfig, SharedJitCompiler};
+
+let shared = SharedJitCompiler::with_segments(SegmentConfig {
+    min_rules: 64,
+    rules_per_segment: 16,
+    max_entries: 128,
+    max_code_bytes: 8 * 1024 * 1024,
+    workers: 2,
+}).unwrap();
+engine.set_jit_compiler(shared.clone());
+engine.run()?;
+let stats = engine.jit_stats().segments;
+println!("{} cached segments, {} new", stats.hits, stats.compiled);
+```
+
+The threshold must be positive. Width is 1–256, entry count is 0–4,096 and compilation workers are 1–32. Zero entries or zero bytes rejects every segmented batch. The default worker count is one. A single miss runs on the caller. A shared compiler serializes cache changes and can compile multiple misses in parallel. Executing engines keep their own frames. Reuse the handle across program revisions to benefit from partial hits. Changing earlier rules can change later offsets and invalidate later segments.
+
+`SharedJitCompiler::with_cache_limit(n)` restores single entries for all strata. Once full, this cache serves hits and sends new shapes to the interpreter. Drop all handles and engines to release the compiler.
 
 `jit_stats()` reports the latest run of this engine. `compiled_strata` counts strata that executed generated code, including `cache_hits`. The compiler can be shared across threads. Each worker creates its own engine.
 

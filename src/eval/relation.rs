@@ -807,6 +807,22 @@ impl Relation {
         }
     }
 
+    /// Named source rows can seed the same recursive relation that a
+    /// retraction invalidates. Discard derived rows but keep live seeds.
+    pub(crate) fn clear_derived(&mut self) {
+        let tags = match self {
+            Relation::Generic(r) => &r.source_tags,
+            #[cfg(feature = "specialized")]
+            Relation::Packed(p) => &p.source_tags,
+        };
+        if tags.iter().all(|tag| *tag == SourceId::ANONYMOUS) {
+            self.clear();
+        } else {
+            self.retract_source(SourceId::ANONYMOUS);
+            self.finish_input();
+        }
+    }
+
     pub fn clear(&mut self) {
         match self {
             Relation::Generic(r) => r.clear(),

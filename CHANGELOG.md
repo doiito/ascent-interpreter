@@ -4,6 +4,9 @@
 
 ### Added
 
+- Segmented JIT for x86-64 and AArch64 with a shared round barrier, adaptive splitting, partial cache hits, capacity limits, idle eviction and optional parallel compilation.
+- `SegmentConfig`, `SharedJitCompiler::with_segments`, segment statistics, `--jit-segment-rules`, `--jit-workers`, `--no-segments` and a benchmark for single-rule updates.
+
 - Linux packages include `examples/shared.dl` and check parallel output and index reuse against the generic interpreter.
 - `Relation::indexed_columns()` and regression checks for deferred materialization, lattice ordering and packed recursive joins.
 
@@ -60,6 +63,8 @@
 - Unknown aggregators, unbound aggregate inputs and malformed percentile parameters now fail during engine compilation.
 
 ### Fixed
+
+- Keep surviving explicitly tagged input seeds when a recursive output is rebuilt after retraction.
 
 - Prevented a non-terminating x86-64 packed recursive self-join by reserving the outer position register during recent scans.
 - Reloaded wide recursive tuple addresses after potential storage growth and synchronized deferred rows before packed-to-generic conversion.

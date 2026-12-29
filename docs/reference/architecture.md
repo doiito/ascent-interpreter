@@ -254,13 +254,21 @@ The asm backend handles:
 
 Both backends guard signed division, remainder and shift counts. Short-circuit conditions skip unused operands. Arithmetic that fails a checked operation skips that result. Unsupported types and shapes are rejected before native execution.
 
-The shared planner validates column types, expression types, bindings, interned tables and rule structure. Each compiler admits up to 256 stratum entries by default. A full cache continues to serve existing entries. New shapes fall back. Per-engine statistics track execution and rejection reasons for the latest run.
+The shared planner validates column types, expression types, bindings, interned tables and rule structure. Per-engine statistics track execution and rejection reasons for the latest run.
+
+### Segment admission and execution
+
+For a large strongly connected component, the planner computes recursive inputs across all rules, then divides the ordered rules into contiguous groups. Segments share global rule, scan and output offsets. Every pass visits all segments in order and advances the stratum once. A timeout or iteration failure propagates to the caller. There is no replay after execution starts.
+
+Within a compiler, segment identity includes the execution path, frame offsets, recursive inputs, typed rule signature, column types and comparison tables. Preceding facts can change the stratum number without changing an entry. The runtime rechecks the current stratum before reusing a frame. Code generation workers receive only validated data and use private assemblers. The compiler checks the complete batch before evicting idle entries in least-recently-used order. Running calls hold strong references. On x86-64 a single extra pooled packed frame holds weak identities for the ordered code segments. The engine checks these and rebinds the frame before reuse. Eviction can release code while that frame is idle.
+
+The default whole-stratum cache holds 256 entries. Segments have their own limits of 256 entries and 16 MiB of executable buffer capacity. Compilation or admission failure selects interpretation for that stratum. [Configuration and rollback](../guide/embedding.md) describe both caches.
 
 On AArch64, x19 holds the invocation, x20 addresses the bindings, x21 through x24 hold scan cursors, and x25 and x26 track the output batch. The emitter publishes each complete record into a 256-word buffer. Flushing deduplicates staged tuples. The round boundary commits rows to packed storage after input cursors expire. x86-64 has direct projections and an AVX2 filtering path on supported CPUs.
 
 ### Incremental evaluation
 
-Monotone additions use delta propagation. Retractions, negation and aggregates can invalidate prior outputs. The engine finds all writers of the affected relations, clears stale outputs, invalidates packed indices and rescans affected strata. Separate external input relations from derived relations so that rebuilding a derived relation never discards external facts.
+Monotone additions use delta propagation. Retractions, negation and aggregates can invalidate prior outputs. The engine finds all writers of the affected relations, clears stale outputs, invalidates packed indices and rescans affected strata. Rebuilds retain surviving inputs with named source tags. Keep anonymous input facts in separate relations because they cannot be distinguished from derived rows.
 
 The engine retains one immutable plan of compiled rules, read/write sets and dependencies. A program update or new aggregate registration invalidates the plan. Rule bindings, timers and relation data remain local to the current execution or engine. Enable `Engine::set_profiling(true)` to inspect the most recent run with `execution_profile()`. Fused JIT loops report one elapsed time per stratum.
 
@@ -270,7 +278,7 @@ Run `scripts/check.sh perf` for transitive closure and triangle detection. The r
 
 ### Cold compilation and interpreted joins
 
-The x86-64 backend retains one entry and a matching frame layout for each compiled stratum. A recursive inner probe, negation or aggregate selects the packed entry. Eligible direct projections use the native entry. Packed scans populate only the probed columns. A projection can acquire indices later when its relation becomes an inner input. Both emitters classify recursive inputs once per cache miss from the union of all heads. A single head needs only a name comparison. Larger strata use a temporary set of relation names.
+The x86-64 backend selects one frame layout for all entries of a stratum. A recursive inner probe, negation or aggregate selects the packed entry. Large segmented strata without joins use packed scans so later rules can consume earlier insertions in the same pass. Smaller eligible projections use the native entry. Packed scans populate only the probed columns. A projection can acquire indices later when its relation becomes an inner input. Both emitters classify recursive inputs from the union of all heads. A single head needs only a name comparison. Larger strata use a temporary set of relation names.
 
 On x86-64, a single rule with one head and two positive clauses can defer updates to a full inner index when only the inner clause is recursive and binds a new variable. Each later variant reads recent rows. Before the next full scan, the engine indexes any deferred tail. Self-joins also use an outer delta variant and keep their full indices current. A packed recent scan reserves both the row index pointer and its position. Wide recursive probes reload the tuple base before each access because a head insertion can move the buffer.
 

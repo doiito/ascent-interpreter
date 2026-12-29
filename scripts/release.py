@@ -174,6 +174,24 @@ def smoke(binary, target):
                         "missing macro native execution evidence")
             print(f"{target} jit={jit} verified six reachable pairs and local macros")
 
+        ring = Path(tmp) / "ring.dl"
+        ring.write_text("".join(f"relation r{i}(i32); r{(i + 1) % 128}(x) <-- r{i}(x);\n"
+                                for i in range(128)) + "r1(8);\n")
+        whole, split = [
+            subprocess.run([*runner, str(program), "--jit-stats", *flags, ring],
+                           capture_output=True, check=True, text=True, timeout=60)
+            for flags in (["--no-segments"], ["--jit-workers", "2"])
+        ]
+        require(split.stdout == whole.stdout and split.stdout.count("  (8)\n") == 128,
+                "unexpected segmented ring output")
+        for result in (whole, split):
+            require(f"JIT {arch} compiled=1 cache_hits=0 fallback=0" in result.stderr.splitlines(),
+                    "ring did not execute as one compiled stratum")
+        require("segmented_strata=" not in whole.stderr and
+                "segmented_strata=1 segment_hits=0 segments_compiled=4" in split.stderr and
+                "compile_workers=2" in split.stderr, "missing segment execution evidence")
+        print(f"{target} verified four compiled segments against a whole-stratum entry")
+
         serial = subprocess.run([*runner, str(program), "--no-compact-joins", SHARED_EXAMPLE],
                                 capture_output=True, check=True, text=True, timeout=60)
         batch = subprocess.run([*runner, str(program), "--profile", "--layer-workers", "4", SHARED_EXAMPLE],

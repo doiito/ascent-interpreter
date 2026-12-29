@@ -59,6 +59,7 @@ use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 use rustc_hash::FxHashMap;
 
 use super::plan::{MAX_CLAUSES, RecursiveInputs, is_interned_literal, literal_i32_imm};
+use super::segments::Base;
 use crate::eval::compiled::{
     CAggArg, CAggregation, CBinOp, CClause, CClauseArg, CCondition, CExpr, CHeadClause, CUnOp,
 };
@@ -111,6 +112,10 @@ pub struct AsmStratum {
 impl AsmStratum {
     pub(crate) fn code_len(&self) -> usize {
         self.buffer.len()
+    }
+
+    pub(super) fn buffer_capacity(&self) -> usize {
+        self.buffer.size()
     }
 }
 
@@ -1840,6 +1845,7 @@ fn codegen_stratum_asm_inner(
     jit_rel_data_grow_addr: usize,
     jit_tuple_set_grow_addr: usize,
     intern_cmps: &[InternCmp],
+    segment: Option<Base>,
 ) -> Result<AsmStratum, String> {
     // ── Eligibility ──────────────────────────────────────────────────────────
     if var_count > 10_000 {
@@ -1942,12 +1948,14 @@ fn codegen_stratum_asm_inner(
     );
 
     let exit_lbl = asm.new_dynamic_label();
+    let inner_hdr = asm.new_dynamic_label();
+    let base = segment.unwrap_or_default();
 
     // Compute per-rule base index into the flat handles_buf / tuple_sets_buf.
     // Each rule contributes clause_count * 2 entries (full + recent per clause).
     let rule_handle_bases: Vec<usize> = {
         let mut bases = Vec::with_capacity(rules.len());
-        let mut offset = 0usize;
+        let mut offset = base.handle;
         for (clauses, _, _, _, _) in rules.iter() {
             bases.push(offset);
             offset += clauses.len() * 2;
@@ -1958,7 +1966,7 @@ fn codegen_stratum_asm_inner(
     // Each rule contributes head_count entries to the flat head_specs / head_rels arrays.
     let rule_head_bases: Vec<usize> = {
         let mut bases = Vec::with_capacity(rules.len());
-        let mut offset = 0usize;
+        let mut offset = base.head;
         for (_, heads, _, _, _) in rules.iter() {
             bases.push(offset);
             offset += heads.len();
@@ -1969,7 +1977,11 @@ fn codegen_stratum_asm_inner(
     // In the native path, scan_rels pointers may be stale (pointing into a JitNativeRelData
     // that was rebuilt by a previous advance_jit call between cache creation and first invocation).
     // Call advance once upfront to refresh them before the full variants run.
-    if use_jit_native {
+    if segment.is_some() {
+        // The segmented SysV entry receives the phase in esi. Only the
+        // caller advances the common frame, after every segment returns.
+        dynasm!(asm; test esi, esi; jnz =>inner_hdr);
+    } else if use_jit_native {
         dynasm!(asm; mov rdi, [rbp + CTX_SLOT]);
         call_abs!(asm, advance_addr);
         // Don't check al here — full variants must run regardless of whether anything changed,
@@ -1981,7 +1993,7 @@ fn codegen_stratum_asm_inner(
         let icmp = intern_cmps.get(rule_i).unwrap_or(&EMPTY_INTERN_CMP);
         emit_rule_variant(
             &mut asm,
-            rule_i,
+            base.rule + rule_i,
             &mutable[rule_i],
             clauses,
             heads,
@@ -2008,13 +2020,15 @@ fn codegen_stratum_asm_inner(
     if asm.offset().0 > 512 * 1024 {
         return Err("stratum too large".into());
     }
-    // advance(ctx) → al
-    dynasm!(asm; mov rdi, [rbp + CTX_SLOT]);
-    call_abs!(asm, advance_addr);
-    dynasm!(asm; test al, al; jz =>exit_lbl);
+    if segment.is_some() {
+        dynasm!(asm; jmp =>exit_lbl);
+    } else {
+        dynasm!(asm; mov rdi, [rbp + CTX_SLOT]);
+        call_abs!(asm, advance_addr);
+        dynasm!(asm; test al, al; jz =>exit_lbl);
+    }
 
     // Recent-variant loop
-    let inner_hdr = asm.new_dynamic_label();
     dynasm!(asm; =>inner_hdr);
 
     for (rule_i, (clauses, heads, conds, nots, aggs)) in rules.iter().enumerate() {
@@ -2025,7 +2039,7 @@ fn codegen_stratum_asm_inner(
             }
             emit_rule_variant(
                 &mut asm,
-                rule_i,
+                base.rule + rule_i,
                 &mutable[rule_i],
                 clauses,
                 heads,
@@ -2050,9 +2064,11 @@ fn codegen_stratum_asm_inner(
         }
     }
 
-    dynasm!(asm; mov rdi, [rbp + CTX_SLOT]);
-    call_abs!(asm, advance_addr);
-    dynasm!(asm; test al, al; jnz =>inner_hdr);
+    if segment.is_none() {
+        dynasm!(asm; mov rdi, [rbp + CTX_SLOT]);
+        call_abs!(asm, advance_addr);
+        dynasm!(asm; test al, al; jnz =>inner_hdr);
+    }
 
     if asm.offset().0 > 512 * 1024 {
         return Err("stratum too large".into());
@@ -2070,6 +2086,9 @@ fn codegen_stratum_asm_inner(
         ; ret
     );
 
+    if asm.offset().0 > 512 * 1024 {
+        return Err("stratum too large".into());
+    }
     let buffer = asm
         .finalize()
         .map_err(|_| "asm finalize: reloc error".to_string())?;
@@ -2083,7 +2102,7 @@ fn codegen_stratum_asm_inner(
 ///
 /// Not-clauses are anti-join checks emitted before head insertion.
 #[allow(clippy::too_many_arguments)]
-pub fn codegen_stratum_asm(
+pub(super) fn codegen_stratum_asm(
     rules: &[AsmRuleRef<'_>],
     mutable: &[RecursiveInputs],
     var_count: usize,
@@ -2093,6 +2112,7 @@ pub fn codegen_stratum_asm(
     packed_data_ptr_addr: usize,
     packed_recent_ptr_addr: usize,
     intern_cmps: &[InternCmp],
+    segment: Option<Base>,
 ) -> Result<AsmStratum, String> {
     codegen_stratum_asm_inner(
         rules,
@@ -2107,6 +2127,7 @@ pub fn codegen_stratum_asm(
         0, // jit_rel_data_grow_addr unused in non-native path
         0, // jit_tuple_set_grow_addr unused in non-native path
         intern_cmps,
+        segment,
     )
 }
 
@@ -2120,12 +2141,13 @@ pub fn codegen_stratum_asm(
 ///
 /// Note: negation clauses are NOT supported in the native path. Rules with negation
 /// cause the native compile to fail, falling back to the non-native asm path.
-pub fn codegen_stratum_asm_native(
+pub(super) fn codegen_stratum_asm_native(
     rules: &[AsmRuleRef<'_>],
     mutable: &[RecursiveInputs],
     var_count: usize,
     advance_native_addr: usize,
     intern_cmps: &[InternCmp],
+    segment: Option<Base>,
 ) -> Result<AsmStratum, String> {
     codegen_stratum_asm_inner(
         rules,
@@ -2140,5 +2162,6 @@ pub fn codegen_stratum_asm_native(
         storage::jit_rel_data_grow as *const () as usize,
         storage::jit_tuple_set_grow as *const () as usize,
         intern_cmps,
+        segment,
     )
 }

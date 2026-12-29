@@ -31,7 +31,7 @@
 
 ## F05 至 F12 执行证据
 
-详见[第二轮优化决策](runtime-design.md)。F05 专项执行 runtime、optimization、cli 三套测试。F07 对照[第三轮设计](optimization.md)核对新行为和性能门禁。F08 复核增量依赖、递归连接和测量环境。F06-02 需额外核验 QEMU 执行器及两份 ARM64 日志，主机 CLI 测试无法单独证明交叉运行成功。
+详见[第二轮优化决策](runtime-design.md)。F05 专项执行 runtime、optimization、cli、segments、incremental、production 六套测试。F07 对照[第三轮设计](optimization.md)核对新行为和性能门禁。F08 复核增量依赖、递归连接和测量环境。F06-02 需额外核验 QEMU 执行器及两份 ARM64 日志，主机 CLI 测试无法单独证明交叉运行成功。
 
 | ID | 能力 | 范围 | 测试证据 | 验收边界 |
 | --- | --- | --- | --- | --- |
@@ -39,6 +39,15 @@
 | F05-02 | 层与规则统计 | 部分 | profiles_reset_and_record_real_interpreter_work | 对应 measure_rule_times 和 scc_times_summary 的诊断需求，合并 JIT 只计层 |
 | F05-03 | 并行等值连接 | 部分 | parallel_join_preserves_order_and_limits | 可分区的规则体使用 1 至 32 个线程，跨层调度另见 F13-02，通用 Rust 并行宏未实现 |
 | F05-04 | 专用关系存储 | 部分 | sparse_keys_reverse_columns_and_retractions | 规则内临时二元 i32 邻接索引，暂不开放 BYODS 存储 ABI |
+| F05-05 | 大层分段 JIT | 已验证 | large_ring_runs_as_one_segmented_stratum | 2048 条互递归规则按 64 段执行，同一层只计一次接管 |
+| F05-05-01 | 按完整规则拆分 | 已验证 | code_size_and_invalid_config_fail_closed | 每个可执行入口不超过 512 KiB |
+| F05-05-02 | 统一轮次与差量 | 已验证 | one_round_barrier_controls_limits_and_empty_batches | 完成一轮所有分段后统一推进差量 |
+| F05-05-03 | 局部失效 | 已验证 | one_edit_reuses_unchanged_machine_code | 128 条规则单点改常量可命中四段中的三段 |
+| F05-05-04 | 双架构执行 | 已验证 | segment_offsets_cover_recursive_inner_scans_and_multiple_heads | x86-64 与 AArch64 共享全局规则、探测和输出偏移 |
+| F05-05-05 | 缓存配额与淘汰 | 已验证 | eviction_preserves_hot_entries_and_rejected_batches | 按条目和可执行缓冲容量逐出空闲段 |
+| F05-05-06 | 自适应策略 | 已验证 | small_layers_keep_original_entry_and_explicit_rollback | 小层优先单入口，超限后缩段，记住最近成功宽度 |
+| F05-05-07 | 分段并行编译 | 已验证 | parallel_compilation_is_bounded_and_shared | 允许 1 至 32 个编译工作线程，按原始段序发布 |
+| F05-05-08 | 分段诊断 | 已验证 | segment_profiles_reset_and_checked_runs_bypass_code | 按调用报告命中、生成、淘汰、拒绝、拆分、工作线程和字节 |
 | F05-06 | 方法与表达式过滤 | 部分 | unknown_method_is_not_an_aggregate_wildcard | 未注册方法返回错误，启用 method-registry 后支持宿主方法，任意 Rust 模式仍未覆盖 |
 | F05-07 | 未绑定聚合输入诊断 | 已验证 | missing_aggregate_column_is_rejected_before_writes | 直接列缺失时提前拒绝，外层绑定也不能代替缺失列，覆盖两种模式 |
 | F06-01 | 可复用求值计划 | 已验证 | plan_reuse_invalidates_on_program_change | 程序变更使缓存失效，增量和全量独立记录 |
@@ -91,13 +100,9 @@
 | F15-03 | 原生只读投影 | 已验证 | read_only_inputs_have_no_native_delta_projection | x86-64 只读输入无近期副本，两个后端对照冷热三角形 |
 | F15-04 | 保留键检查复用 | 已验证 | repeated_probe_validation_distinguishes_columns_and_new_rows | x86-64 仅在本次校验借用期间复用，ARM64 检查原生结果 |
 
-## F05 候选需求与升级条件
+## 扩展范围和升级条件
 
-候选项均未通过功能验收。门禁检查每行有独立编号、优先级、验收条件与验证方法。启用时须先在需求表和测试清单中登记新条目，加入实际执行证据，保留本次决策记录。
-
-| ID | 优先级 | 候选需求 | 必须通过的正反例 | 未来验收方法 |
-| --- | --- | --- | --- | --- |
-| F05-05 | P2 | 评估 segment-codegen 对应的大层拆分与分段缓存 | 大规则集无语义漂移，预算不足时完整回退 | 生成代码体积、冷启动与缓存隔离基准 |
+F05-05 为本项目双架构 JIT 的扩展。上表核验功能和实际接管，性能证据单列在[验收历史](history.md#f05-05)。F05-01 至 04 和 06 保持表内限定范围。分段并行编译不改变 F13-02 的求值调度。
 
 `ascent!` 与 `ascent_run!` 生成 Rust 类型或表达式，`struct` 泛型、任意 Rust 函数、过程宏及 WASM 绑定属于宿主集成。解析属性不保证其代码生成语义生效。当前共享编译器支持多引擎并发，全量调用可显式并行处理相邻的独立连接层，层内也可分区，两者不嵌套。生产环境不应将此库作为隔离不受信程序的沙箱。
 

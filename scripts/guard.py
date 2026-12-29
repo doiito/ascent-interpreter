@@ -56,7 +56,7 @@ def matrix_evidence(targets, matrix=None):
     for line in Path("docs/requirements/requirements.md").read_text().splitlines():
         if line.startswith("| F"):
             key, positive, negative, suite = [s.strip() for s in line.strip("|").split("|")]
-            require(key not in requirements and re.fullmatch(r"F\d+-\d+", key)
+            require(key not in requirements and re.fullmatch(r"F\d+-\d+(?:-\d+)?", key)
                     and positive and negative and (suite in targets or suite in scripts), f"invalid requirement {key}")
             requirements[key] = suite
     expected = {f"F{feature:02}-{n:02}" for feature, count in enumerate((5, 3, 3, 12), 1)
@@ -71,20 +71,17 @@ def matrix_evidence(targets, matrix=None):
     expected.update(f"F13-{n:02}" for n in range(1, 5))
     expected.update(f"F14-{n:02}" for n in range(1, 7))
     expected.update(f"F15-{n:02}" for n in range(1, 5))
-    backlog = {"F05-05"}
+    expected.add("F05-05")
+    expected.update(f"F05-05-{n:02}" for n in range(1, 9))
     require(requirements.keys() == expected, "incomplete requirements coverage")
     tracked = {key for key in expected if not key.startswith(("F01-", "F02-", "F03-"))}
-    covered, planned, evidence = set(), set(), set()
+    covered, evidence = set(), set()
     for line in matrix.splitlines():
         if not line.startswith("| F"):
             continue
         fields = [s.strip() for s in line.strip("|").split("|")]
         require(len(fields) == 5 and all(fields), f"incomplete matrix row: {line}")
         key, capability, status, test, _ = fields
-        if key in backlog:
-            require(key not in planned and capability in {"P1", "P2"}, f"invalid backlog row: {key}")
-            planned.add(key)
-            continue
         require(key in tracked and key not in covered
                 and status in {"已验证", "部分"}, f"invalid compatibility row: {key}")
         suite = requirements[key]
@@ -94,7 +91,7 @@ def matrix_evidence(targets, matrix=None):
                 and (suite, test) not in evidence, f"invalid test evidence: {key} {suite}/{test}")
         covered.add(key)
         evidence.add((suite, test))
-    require(covered == tracked and planned == backlog, "missing compatibility or roadmap row")
+    require(covered == tracked, "missing compatibility row")
     require(("internal", "native_iteration_timeout_stops_even_initial_advance") in evidence,
             "missing native timeout coverage")
     evidence.update({("optimization", "cleared_recent_indices_are_empty"),
@@ -114,6 +111,12 @@ def matrix_evidence(targets, matrix=None):
         "macros_reject_captures_invalid_calls_and_recursion", "expansion_bounds_apply_before_disjunction_desugaring",
         "dependencies_repeated_writes_and_negation_are_barriers", "layer_limits_and_native_priority_prevent_dispatch",
         "oversized_parallel_batch_replays_without_partial_output"))
+    evidence.add(("cli", "segment_controls_preserve_outputs_and_diagnostics"))
+    evidence.add(("incremental", "recursive_rebuild_keeps_surviving_and_replaced_source_seeds"))
+    evidence.update(("segments", name) for name in (
+        "oversized_single_entry_splits_once_and_reuses_the_smaller_layout",
+        "many_versions_evict_only_the_replaced_segment", "shared_segments_respect_table_identity_and_order",
+        "active_batches_survive_concurrent_cache_pressure"))
     return evidence
 
 
@@ -150,7 +153,8 @@ def check_sources(targets):
                 require(str(path) in exceptions, f"unreviewed unsafe exception in {path}")
     check_unsafe_policy(Path("src/lib.rs").read_text())
     check_readme_inventory(targets, Path("README.md").read_text())
-    require("#![forbid(unsafe_code)]" in Path("src/eval/jit/plan.rs").read_text(), "unsafe planner")
+    for module in ("plan", "segments", "portable"):
+        require("#![forbid(unsafe_code)]" in Path(f"src/eval/jit/{module}.rs").read_text(), f"unsafe {module}")
     cargo = tomllib.loads(Path("Cargo.toml").read_text())
     rust = tomllib.loads(Path("rust-toolchain.toml").read_text())
     require(cargo["package"]["rust-version"] == rust["toolchain"]["channel"] == "1.98.1"
@@ -196,7 +200,7 @@ def check_output(targets, log, minimal, evidence=()):
 FEATURE_SUITES = {
     "F04": {"ascent_v081", "ascent_compat", "comparison", "macro_parity",
             "syntax_parity", "engine", "internal", "cli"},
-    "F05": {"runtime", "cli", "optimization"},
+    "F05": {"runtime", "cli", "optimization", "segments", "incremental", "production"},
     "F07": {"cli", "optimization", "jit", "production", "incremental"},
     "F08": {"cli", "optimization", "runtime", "production", "incremental", "internal"},
     "F10": {"cli", "optimization", "incremental", "production"},
@@ -206,7 +210,7 @@ FEATURE_SUITES = {
     "F12": {"review", "cli", "fuzz_pipeline", "unit_ast", "unit_desugar", "unit_ir",
             "engine", "internal", "runtime", "incremental", "optimization", "jit", "production"},
 }
-ASAN_SUITES = {"extensions", "review", "internal", "jit", "production", "ascent_v081", "runtime", "optimization"}
+ASAN_SUITES = {"segments", "extensions", "review", "internal", "jit", "production", "ascent_v081", "runtime", "optimization"}
 
 
 if __name__ == "__main__":

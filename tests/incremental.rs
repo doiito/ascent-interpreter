@@ -439,3 +439,31 @@ fn retraction_reruns_all_writers_including_constant_facts() {
         vec![vec![Value::I32(2)], vec![Value::I32(42)]]
     );
 }
+
+#[test]
+fn recursive_rebuild_keeps_surviving_and_replaced_source_seeds() {
+    use ascent_interpreter::eval::{Engine, Value::I32};
+    use ascent_interpreter::ir::Program;
+    let program = Program::from_ast(
+        syn::parse_str("relation p(i32); relation q(i32); p(x) <-- q(x); q(x) <-- p(x);").unwrap(),
+    )
+    .unwrap();
+    let mut e = Engine::new(program);
+    let permanent = e.intern_source("permanent");
+    let changed = e.intern_source("changing");
+    e.insert_with_source("p", vec![I32(1)], permanent).unwrap();
+    e.insert_with_source("q", vec![I32(2)], changed).unwrap();
+    e.run().unwrap();
+    assert_eq!(e.retract_source(changed), 1);
+    e.insert_with_source("q", vec![I32(3)], changed).unwrap();
+    e.run_incremental(&[], &["q"]).unwrap();
+    for name in ["p", "q"] {
+        let rows = e.relation(name).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&[I32(1)]));
+        assert!(rows.contains(&[I32(3)]));
+        assert!(!rows.contains(&[I32(2)]));
+    }
+    assert_eq!(e.retract_source(changed), 1);
+    assert_eq!(e.retract_source(permanent), 1);
+}

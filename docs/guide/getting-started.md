@@ -14,6 +14,8 @@ cargo run -- --jit
 
 ```bash
 cargo run -- --jit-stats examples/paths.dl
+cargo run -- --jit-stats --jit-segment-rules 1 --jit-workers 2 examples/paths.dl
+cargo run -- --jit-stats --no-segments examples/paths.dl
 ```
 
 **Interpreter-only** (disable JIT):
@@ -23,6 +25,8 @@ cargo run --no-default-features -- path/to/program.dl
 ```
 
 Use `--timeout-ms N` for a cooperative per-run time budget and `--max-iterations N` for a per-stratum iteration limit. Both accept nonnegative integers. A zero timeout stops before evaluation.
+
+The second JIT statistics command forces two small strata into one segment each. Look for `segmented_strata=2` and `segments_compiled=2`. Only one miss per stratum needs compiling, so `compile_workers=1` even with a limit of two. `--no-segments` restores whole-stratum compilation. Normal JIT splits from 128 rules, with at most 32 rules per segment. See the [embedding guide](embedding.md) for cache limits and reuse.
 
 Use `--join-workers 4 --profile` to request up to four workers for eligible interpreted binary integer joins. The default is one. The profile reports actual worker use, direct reads of packed input pairs and the estimated probe work in the busiest partition. Small inputs stay serial. Use `--no-compact-joins` to test generic interpretation. Machine code still has priority if you enable the JIT. Combine `--jit-stats --profile` to inspect emitted buffers and preparation, setup and execution times.
 
@@ -49,6 +53,7 @@ Install the Rust target with `rustup target add wasm32-wasip1`. With Node 22 or 
 ```bash
 scripts/check.sh feature F13
 scripts/check.sh feature F14
+scripts/check.sh feature F05
 scripts/check.sh feature F15
 node target/wasi/run-wasi.mjs target/wasi/ascent-interpreter.wasm --expand-macros examples/macros.dl
 ```

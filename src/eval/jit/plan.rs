@@ -352,7 +352,6 @@ pub(super) fn group(rules: &[&CRule]) -> Vec<Rule> {
 pub(super) struct Signature {
     words: Vec<Word>,
     pub tables: Vec<Vec<(u32, (usize, usize))>>,
-    #[cfg(target_arch = "aarch64")]
     schema: Vec<Column>,
 }
 
@@ -366,6 +365,7 @@ enum Word {
     Unary(CUnOp),
     Bytecode(Vec<crate::eval::bytecode::Op>),
     Clause,
+    ExpressionArgument,
     Condition,
     Aggregation,
     Unsupported,
@@ -493,11 +493,11 @@ fn validate_types(rule: &CRule, relations: &FxHashMap<String, Relation>) -> Resu
 impl Signature {
     pub fn new(rules: &[&CRule], var_count: usize) -> Self {
         let mut key = Self {
-            words: vec![Word::Length(var_count)],
+            words: Vec::with_capacity(1 + 12 * rules.len()),
             tables: Vec::new(),
-            #[cfg(target_arch = "aarch64")]
             schema: Vec::new(),
         };
+        key.words.push(Word::Length(var_count));
         for rule in rules {
             key.words.push(Word::Length(rule.heads.len()));
             for head in &rule.heads {
@@ -517,7 +517,10 @@ impl Signature {
                         for arg in &c.args {
                             match arg {
                                 CClauseArg::Var(id) => key.words.push(Word::Variable(*id)),
-                                CClauseArg::Expr(expr) => key.expr(expr),
+                                CClauseArg::Expr(expr) => {
+                                    key.words.push(Word::ExpressionArgument);
+                                    key.expr(expr);
+                                }
                             }
                         }
                         key.words.push(Word::Length(c.conditions.len()));
@@ -549,7 +552,19 @@ impl Signature {
         key
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_arch = "x86_64")]
+    pub fn add_tables(&mut self, cmps: &[super::asm_codegen::InternCmp]) {
+        // Both words of every embedded trait object must match a live table
+        // supplied by the current invocation, including on shared cache hits.
+        if cmps.iter().any(|cmp| !cmp.vars.is_empty()) {
+            for cmp in cmps {
+                let mut tables: Vec<_> = cmp.vars.iter().map(|(&id, &ptr)| (id, ptr)).collect();
+                tables.sort_unstable();
+                self.tables.push(tables);
+            }
+        }
+    }
+
     pub fn add_schema(&mut self, rules: &[&CRule], relations: &FxHashMap<String, Relation>) {
         for rule in rules {
             let names =

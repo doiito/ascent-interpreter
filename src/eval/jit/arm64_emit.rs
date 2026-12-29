@@ -9,7 +9,7 @@ use dynasmrt::{
     DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, aarch64::Assembler, dynasm,
 };
 
-pub(super) struct Code {
+pub(in crate::eval::jit) struct Code {
     buffer: ExecutableBuffer,
 }
 
@@ -18,7 +18,21 @@ impl Code {
         self.buffer.len()
     }
 
-    pub fn run(&self, frame: &mut Frame<'_>) {
+    pub(super) fn buffer_capacity(&self) -> usize {
+        self.buffer.size()
+    }
+
+    pub(super) fn pass(&self, frame: &mut Frame<'_>, recent: bool) {
+        // SAFETY: Only a segmented buffer reaches this entry. It accepts
+        // an exclusive invocation in x0 and a phase selector in w1.
+        let entry: unsafe extern "C" fn(&mut Frame<'_>, u32) =
+            unsafe { std::mem::transmute(self.buffer.ptr(dynasmrt::AssemblyOffset(0))) };
+        // SAFETY: Both the executable and invocation stay live and aligned
+        // until all staged rows have been flushed and the call returns.
+        unsafe { entry(frame, u32::from(recent)) };
+    }
+
+    pub(super) fn run(&self, frame: &mut Frame<'_>) {
         // SAFETY: the buffer owns a finalized AAPCS64 function at offset zero.
         // The caller keeps all scan data and bindings alive until the function returns.
         let entry: unsafe extern "C" fn(&mut Frame<'_>) =
@@ -31,7 +45,9 @@ impl Code {
 pub(super) fn compile(
     rules: &[plan::Rule],
     vars: usize,
-    relations: &FxHashMap<String, Relation>,
+    relations: &FxHashMap<&str, &[PackedType]>,
+    recursive: &[plan::RecursiveInputs],
+    segment: Option<segments::Base>,
 ) -> Result<Code, String> {
     let mut asm = Assembler::new().map_err(|e| e.to_string())?;
     dynasm!(asm
@@ -44,6 +60,10 @@ pub(super) fn compile(
         ; stp x25, x26, [sp, #64]
         ; mov x19, x0
     );
+    if segment.is_some() {
+        // Preserve the phase across the bindings callback.
+        dynasm!(asm; .arch aarch64; mov w21, w1);
+    }
     call(&mut asm, bindings as *const ());
     dynasm!(asm
         ; .arch aarch64
@@ -52,14 +72,17 @@ pub(super) fn compile(
         ; add x26, x20, x9
         ; mov x25, x26
     );
-    let recursive = plan::recursive_inputs(rules);
+    let base = segment.unwrap_or_default();
     let recent_loop = asm.new_dynamic_label();
     let exit = asm.new_dynamic_label();
+    if segment.is_some() {
+        dynasm!(asm; .arch aarch64; cbnz w21, =>recent_loop);
+    }
     for recent in [false, true] {
         if recent {
             dynasm!(asm; .arch aarch64; =>recent_loop);
         }
-        let mut head_base = 0;
+        let mut head_base = base.head;
         for (index, rule) in rules.iter().enumerate() {
             if head_base + rule.heads.len() > u16::MAX as usize {
                 return Err("too many output heads".into());
@@ -67,7 +90,7 @@ pub(super) fn compile(
             let mut emitter = Emitter {
                 asm: &mut asm,
                 rule,
-                index: index as u32,
+                index: (base.rule + index) as u32,
                 head_base,
                 relations,
             };
@@ -86,11 +109,16 @@ pub(super) fn compile(
             }
         }
         dynasm!(asm; .arch aarch64; sub x1, x25, x26; lsr x1, x1, #2; mov x25, x26);
-        call(&mut asm, advance as *const ());
-        if recent {
-            dynasm!(asm; .arch aarch64; cbnz w0, =>recent_loop);
+        if segment.is_some() {
+            call(&mut asm, flush as *const ());
+            dynasm!(asm; .arch aarch64; b =>exit);
         } else {
-            dynasm!(asm; .arch aarch64; cbz w0, =>exit);
+            call(&mut asm, advance as *const ());
+            if recent {
+                dynasm!(asm; .arch aarch64; cbnz w0, =>recent_loop);
+            } else {
+                dynasm!(asm; .arch aarch64; cbz w0, =>exit);
+            }
         }
     }
     dynasm!(asm
@@ -103,6 +131,9 @@ pub(super) fn compile(
         ; ldp x29, x30, [sp], #80
         ; ret
     );
+    if asm.offset().0 > 512 * 1024 {
+        return Err("stratum code exceeds branch budget".into());
+    }
     let buffer = asm
         .finalize()
         .map_err(|_| "AArch64 relocation failed".to_string())?;
@@ -127,7 +158,7 @@ struct Emitter<'a> {
     rule: &'a plan::Rule,
     index: u32,
     head_base: usize,
-    relations: &'a FxHashMap<String, Relation>,
+    relations: &'a FxHashMap<&'a str, &'a [PackedType]>,
 }
 
 impl Emitter<'_> {
@@ -469,7 +500,7 @@ impl Emitter<'_> {
                 let ty = variable.and_then(|id| {
                     self.rule.clauses.iter().find_map(|clause| {
                         let (col, _) = clause.fresh_cols.iter().find(|(_, var)| *var == id)?;
-                        Some(&packed(self.relations, &clause.relation).col_types[*col])
+                        Some(&self.relations[clause.relation.as_str()][*col])
                     })
                 });
                 if matches!(op, Lt | Le | Gt | Ge) && matches!(ty, Some(PackedType::Interned(_))) {
