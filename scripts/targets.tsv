@@ -6,7 +6,7 @@ engine 53 46
 extensions 9 9
 fuzz_pipeline 20 20
 incremental 16 16
-internal 58 36
+internal 65 43
 jit 62 0
 macro_parity 11 0
 optimization 22 18

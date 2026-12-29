@@ -4,6 +4,8 @@
 
 ### Added
 
+- `Relation::indexed_columns()` and regression checks for deferred materialization, lattice ordering and packed recursive joins.
+
 - A single-threaded WASI Preview 1 command module with a Node runner, CI artifact and end-to-end checks.
 - Opt-in local rule macros with explicit parameters, bounded expansion and CLI, REPL and library support.
 - Opt-in evaluation across independent join strata, ordered commits, shared candidate bounds and scheduling counters.
@@ -34,6 +36,9 @@
 
 ### Changed
 
+- Full interpreter column maps build on demand. Packed inserts reuse vacant deduplication slots until a resize.
+- Both JIT backends classify recursive inputs once per cold compilation. The x86-64 packed path skips unused full-index updates in linear right recursion.
+
 - Engine writes validate declared column types. `update_program` returns a result and rejects schema changes. `HeadItemNode::clause` returns an option.
 - Split rule traversal and x86-64 probes into dedicated modules. Require local safety explanations for low-level operations.
 
@@ -51,6 +56,9 @@
 - Unknown aggregators, unbound aggregate inputs and malformed percentile parameters now fail during engine compilation.
 
 ### Fixed
+
+- Prevented a non-terminating x86-64 packed recursive self-join by reserving the outer position register during recent scans.
+- Reloaded wide recursive tuple addresses after potential storage growth and synchronized deferred rows before packed-to-generic conversion.
 
 - Parse `ident` and `expr` macro parameters into their corresponding AST variants.
 

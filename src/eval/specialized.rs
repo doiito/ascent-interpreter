@@ -15,7 +15,7 @@ use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use crate::eval::intern;
-use crate::eval::relation::{SourceId, survivors};
+use crate::eval::relation::{ColumnIndices, SourceId, survivors};
 use crate::eval::value::{InternTable, Tuple, Value};
 
 /// General-purpose intern table for arbitrary `Value`s.
@@ -285,7 +285,7 @@ pub struct PackedStorage {
     /// Tuple indices from previous iteration.
     pub(crate) recent: Vec<usize>,
     /// Per-column u32-keyed index.
-    indices: Vec<FxHashMap<u32, Vec<usize>>>,
+    pub(crate) indices: ColumnIndices<u32>,
     /// Per-column u32-keyed index for recent tuples.
     recent_col_indices: Vec<FxHashMap<u32, Vec<usize>>>,
     /// Source tag per tuple.
@@ -308,11 +308,13 @@ pub struct PackedStorage {
     /// Inner-clause lookup columns for the active packed stratum.
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) jit_probe_cols: Vec<usize>,
+    /// Whether a delta variant of the active stratum reads this full index.
+    #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+    pub(crate) jit_refresh_full: bool,
     /// True if this relation is EDB in the current stratum (never written by any rule head).
     ///
     /// When true, `update_jit_indices` builds the full index contiguously ONCE and then
-    /// skips all subsequent rebuilds (the relation is stable). The recent index is also
-    /// built contiguously each iteration. Set by `eval.rs` before running a stratum.
+    /// skips subsequent rebuilds. Read-only inputs have no recent variant.
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
     pub(crate) jit_is_edb: bool,
     /// True if this relation is a sink in the current stratum (appears only in rule heads,
@@ -346,7 +348,7 @@ impl PackedStorage {
             arity,
             delta: Vec::new(),
             recent: Vec::new(),
-            indices: (0..arity).map(|_| FxHashMap::default()).collect(),
+            indices: ColumnIndices::new(arity, false),
             recent_col_indices: (0..arity).map(|_| FxHashMap::default()).collect(),
             source_tags: Vec::new(),
             interp_synced_count: 0,
@@ -358,6 +360,8 @@ impl PackedStorage {
             jit_full_indexed_count: 0,
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_probe_cols: Vec::new(),
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+            jit_refresh_full: true,
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_is_edb: false,
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
@@ -533,9 +537,7 @@ impl PackedStorage {
         for i in self.interp_synced_count..self.count {
             let start = i * self.arity;
             let packed = &self.packed_data[start..start + self.arity];
-            for (col, &p) in packed.iter().enumerate() {
-                self.indices[col].entry(p).or_default().push(i);
-            }
+            self.indices.append(packed, i);
             for (col, &p) in packed.iter().enumerate() {
                 self.value_data.push(self.col_types[col].unpack(p));
             }
@@ -556,9 +558,7 @@ impl PackedStorage {
                 .get(&key)
                 .map_or(&[], |v: &Vec<usize>| v.as_slice())
         } else {
-            self.indices[col]
-                .get(&key)
-                .map_or(&[], |v: &Vec<usize>| v.as_slice())
+            self.lookup_full(col, key)
         }
     }
 
@@ -625,9 +625,7 @@ impl PackedStorage {
 
         // New tuple: append to both buffers
         let idx = self.count;
-        for (col, &p) in packed.iter().enumerate() {
-            self.indices[col].entry(p).or_default().push(idx);
-        }
+        self.indices.append(packed, idx);
         self.value_data.extend(tuple);
         self.packed_data.extend_from_slice(packed);
         self.source_tags.push(source);
@@ -670,9 +668,7 @@ impl PackedStorage {
         true
     }
 
-    /// Insert a pre-packed tuple whose dedup entry has already been written by the JIT.
-    ///
-    /// Skips the `jit_dedup.insert_if_new` check (the JIT wrote to the dedup table inline).
+    /// Test membership directly against the packed deduplication table.
     pub fn contains(&self, tuple: &[Value]) -> bool {
         if self.arity == 0 {
             return self.count > 0;
@@ -708,18 +704,21 @@ impl PackedStorage {
         (0..self.count).map(move |i| self.value_slice(i))
     }
 
+    fn lookup_full(&self, col: usize, key: u32) -> &[usize] {
+        // Raw JIT writes join this view exactly once, at interpreter sync.
+        let prefix = &self.packed_data[..self.interp_synced_count * self.arity];
+        self.indices.lookup(prefix, col, &key)
+    }
+
     pub fn lookup(&self, col: usize, value: &Value) -> &[usize] {
-        let Some(packed_val) = self.col_types[col].pack(value) else {
+        let Some(packed_val) = self.col_types.get(col).and_then(|ty| ty.pack(value)) else {
             return &[];
         };
-        self.indices
-            .get(col)
-            .and_then(|idx| idx.get(&packed_val))
-            .map_or(&[], Vec::as_slice)
+        self.lookup_full(col, packed_val)
     }
 
     pub fn lookup_recent(&self, col: usize, value: &Value) -> &[usize] {
-        let Some(packed_val) = self.col_types[col].pack(value) else {
+        let Some(packed_val) = self.col_types.get(col).and_then(|ty| ty.pack(value)) else {
             return &[];
         };
         self.recent_col_indices
@@ -835,7 +834,7 @@ impl PackedStorage {
         self.delta.clear(); // clear the recycled buffer (former recent) for reuse
         // Skip recent_col_indices rebuild — JIT uses jit_recent_indices.
         if update_hash_indices {
-            self.update_jit_indices();
+            self.update_jit_indices(self.jit_refresh_full);
         }
 
         // Rebuild jit_native only if it has already been initialized.
@@ -992,7 +991,7 @@ impl PackedStorage {
     /// Prepare the current stratum before publishing any lookup handles.
     /// A role transition changes the format even when the row count is unchanged.
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
-    pub(crate) fn prepare_probes(&mut self, cols: Vec<usize>) {
+    pub(crate) fn prepare_probes(&mut self, cols: Vec<usize>, refresh_full: bool) {
         if self.jit_probe_cols != cols
             || self.jit_index_is_edb_fmt != self.jit_is_edb
             || self.jit_indices.len() != self.arity
@@ -1007,11 +1006,13 @@ impl PackedStorage {
             self.jit_probe_cols = cols;
             self.jit_index_is_edb_fmt = self.jit_is_edb;
         }
-        self.update_jit_indices();
+        self.jit_refresh_full = refresh_full || self.jit_is_edb;
+        // Catch up the deferred tail before publishing any full-pass handle.
+        self.update_jit_indices(true);
     }
 
     #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
-    pub(crate) fn update_jit_indices(&mut self) {
+    fn update_jit_indices(&mut self, refresh_full: bool) {
         let arity = self.arity;
         for &col in &self.jit_probe_cols {
             let data = &self.packed_data;
@@ -1033,10 +1034,12 @@ impl PackedStorage {
                 // A read-only relation cannot produce a recent variant.
                 continue;
             }
-            let full = &mut self.jit_indices[col];
-            for i in self.jit_full_indexed_count..self.count {
-                let (key, value) = pair(i);
-                full.insert(key, value);
+            if refresh_full {
+                let full = &mut self.jit_indices[col];
+                for i in self.jit_full_indexed_count..self.count {
+                    let (key, value) = pair(i);
+                    full.insert(key, value);
+                }
             }
             let recent = &mut self.jit_recent_indices[col];
             recent.clear_for_rebuild();
@@ -1045,7 +1048,9 @@ impl PackedStorage {
                 recent.insert(key, value);
             }
         }
-        self.jit_full_indexed_count = self.count;
+        if refresh_full {
+            self.jit_full_indexed_count = self.count;
+        }
     }
 
     pub fn set_delta_range(&mut self, start: usize) {
@@ -1070,6 +1075,7 @@ impl PackedStorage {
     /// A rebuild can change row indices even when the final length is the
     /// same. Invalidate all positional views before publishing replacement rows.
     fn invalidate_views(&mut self) {
+        self.indices = ColumnIndices::new(self.arity, false);
         self.interp_synced_count = self.count;
         #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
         {
@@ -1077,6 +1083,7 @@ impl PackedStorage {
             self.jit_recent_indices.clear();
             self.jit_full_indexed_count = 0;
             self.jit_probe_cols.clear();
+            self.jit_refresh_full = true;
             self.jit_index_is_edb_fmt = false;
             self.jit_native = None;
         }
@@ -1090,9 +1097,6 @@ impl PackedStorage {
         self.jit_dedup.clear();
         self.delta.clear();
         self.recent.clear();
-        for idx in &mut self.indices {
-            idx.clear();
-        }
         for idx in &mut self.recent_col_indices {
             idx.clear();
         }
@@ -1169,8 +1173,6 @@ impl PackedStorage {
         let mut new_packed_data = Vec::with_capacity(self.packed_data.len());
         let mut new_sources = Vec::with_capacity(self.source_tags.len());
         let mut new_jit_dedup = crate::eval::jit_index::JitDedupTable::new(arity);
-        let mut new_indices: Vec<FxHashMap<u32, Vec<usize>>> =
-            (0..arity).map(|_| FxHashMap::default()).collect();
         let mut new_count = 0;
 
         for (i, &kept) in keep.iter().enumerate().take(self.count) {
@@ -1179,15 +1181,10 @@ impl PackedStorage {
             }
             let value_tuple = &self.value_data[i * arity..(i + 1) * arity];
             let packed_tuple = &self.packed_data[i * arity..(i + 1) * arity];
-            let idx = new_count;
 
             new_value_data.extend_from_slice(value_tuple);
             new_packed_data.extend_from_slice(packed_tuple);
             new_sources.push(self.source_tags[i]);
-
-            for (col, &p) in packed_tuple.iter().enumerate() {
-                new_indices[col].entry(p).or_default().push(idx);
-            }
 
             let hash = crate::eval::jit_index::jit_dedup_hash(packed_tuple);
             new_jit_dedup.insert(hash, packed_tuple);
@@ -1201,7 +1198,6 @@ impl PackedStorage {
         self.count = new_count;
         self.invalidate_views();
         self.jit_dedup = new_jit_dedup;
-        self.indices = new_indices;
         self.delta.clear();
         self.recent.clear();
         for col in &mut self.recent_col_indices {
@@ -1213,15 +1209,15 @@ impl PackedStorage {
     ///
     /// Called when a packed relation receives a value that can't be packed
     /// (type mismatch), requiring fallback to generic storage.
-    pub fn into_generic(self) -> crate::eval::relation::RelationStorage {
+    pub fn into_generic(mut self) -> crate::eval::relation::RelationStorage {
         use std::hash::{Hash, Hasher};
 
+        self.ensure_interp_synced();
         let arity = self.arity;
         let mut dedup = HashTable::new();
-        let mut indices: Vec<FxHashMap<super::Value, Vec<usize>>> =
-            (0..arity).map(|_| FxHashMap::default()).collect();
+        let indices = ColumnIndices::new(arity, false);
 
-        // Rebuild dedup and indices from the value buffer
+        // Rebuild dedup from the value buffer
         for i in 0..self.count {
             let tuple = &self.value_data[i * arity..(i + 1) * arity];
             let hash = {
@@ -1235,9 +1231,6 @@ impl PackedStorage {
                 data_ref[j * arity..(j + 1) * arity].hash(&mut h);
                 h.finish()
             });
-            for (col, val) in tuple.iter().enumerate() {
-                indices[col].entry(val.clone()).or_default().push(i);
-            }
         }
 
         // Rebuild recent_col_indices
@@ -1298,6 +1291,8 @@ impl Clone for PackedStorage {
             jit_full_indexed_count: self.jit_full_indexed_count,
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_probe_cols: self.jit_probe_cols.clone(),
+            #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
+            jit_refresh_full: self.jit_refresh_full,
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]
             jit_is_edb: self.jit_is_edb,
             #[cfg(all(feature = "jit-asm", target_arch = "x86_64"))]

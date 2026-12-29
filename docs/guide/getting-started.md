@@ -48,6 +48,7 @@ Install the Rust target with `rustup target add wasm32-wasip1`. With Node 22 or 
 
 ```bash
 scripts/check.sh feature F13
+scripts/check.sh feature F14
 node target/wasi/run-wasi.mjs target/wasi/ascent-interpreter.wasm --expand-macros examples/macros.dl
 ```
 

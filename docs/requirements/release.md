@@ -28,13 +28,14 @@ F13 先执行 `rustup target add wasm32-wasip1` 并安装支持 Preview 1 的 No
 | `scripts/check.sh feature F11` | 独立解析测试工程的本地依赖或版本与主包不符、两个入口无法锁定离线检查 |
 | `scripts/check.sh feature F12` | [外部评审](review.md)中的宏错误、列类型、溢出、配额、清单、许可与底层审计回归 |
 | `scripts/check.sh feature F13` | [扩展方案](extension-design.md)中的跨层并行、宏展开、大层代码量和 WASI 实包执行任一缺失或失败 |
+| `scripts/check.sh feature F14` | [按需索引与递归扫描](optimization.md#f14)出现列视图错位、循环不终止、宽行扩容读取错误、碰撞丢失或互递归变体缺失 |
 | `scripts/check.sh verified` | local 未通过，或默认发布构建、全功能 Release 测试、严格 Rust 文档构建失败 |
 | `scripts/check-arm64-cross.sh` | ARM64 musl 编译或 Clippy 失败。指定 `ASCENT_ARM64_RUNNER` 后还要求两个模式的集成测试全过 |
 | `scripts/check-asan.sh` | 诊断构建检测到越界、释放后访问、泄漏、进程异常退出或八套测试清单不符 |
 | `scripts/check.sh perf` | 缺少新样本、值非法、热 JIT 中位数不低于解释器、提供基线时任一受控项超过预算 |
 | `scripts/check.sh production` | 未指定逻辑 CPU 或审核基线或本机 verified、含泄漏检查的 ASan、同核空闲检查、基线对比任一失败 |
 
-F01 至 F03 的专项命令用于定位，不能替代全量清单。实际执行数量来自测试进程摘要。F04 至 F08、F10、F12 和 F13 还校验具体函数名与测试进程输出。全功能要求原生计时器用例，纯解释器构建保留同套件中的其他测试。仅 F05-05 尚处于候选阶段，只检查跟踪完整性。
+F01 至 F03 的专项命令用于定位，不能替代全量清单。实际执行数量来自测试进程摘要。F04 至 F08、F10、F12 至 F14 还校验具体函数名与测试进程输出。全功能要求原生计时器用例，纯解释器构建保留同套件中的其他测试。仅 F05-05 尚处于候选阶段，只检查跟踪完整性。
 
 ## 性能与资源
 

@@ -121,31 +121,26 @@ impl JitCompiler {
         let rules: Vec<_> = data.iter().map(plan::Rule::as_ref).collect();
         // Recursive inner probes need the packed linked-list representation.
         // Reject them before allocating an assembler or emitting a partial loop.
-        let native_ok = data.iter().all(|r| {
-            r.negations.is_empty()
-                && r.aggregates.is_empty()
-                && r.clauses.iter().skip(1).all(|c| {
-                    !data
-                        .iter()
-                        .flat_map(|r| &r.heads)
-                        .any(|h| h.relation == c.relation)
-                })
+        let recursive = plan::recursive_inputs(data);
+        let native_ok = data.iter().zip(&recursive).all(|(r, flags)| {
+            r.negations.is_empty() && r.aggregates.is_empty() && !flags[1..].contains(&true)
         });
-        if native_ok {
-            let native_rules: Vec<_> = rules.iter().map(|r| (r.0, r.1, r.2)).collect();
-            if let Ok(native) = asm_codegen::codegen_stratum_asm_native(
-                &native_rules,
+        if native_ok
+            && let Ok(native) = asm_codegen::codegen_stratum_asm_native(
+                &rules,
+                &recursive,
                 vars,
                 packed_helpers::jit_advance_native as *const () as usize,
                 cmps,
-            ) {
-                let entry = Entry::Native(native.fn_ptr);
-                self.asm_buffers.push(native);
-                return Ok(entry);
-            }
+            )
+        {
+            let entry = Entry::Native(native.fn_ptr);
+            self.asm_buffers.push(native);
+            return Ok(entry);
         }
         let packed = asm_codegen::codegen_stratum_asm(
             &rules,
+            &recursive,
             vars,
             packed_helpers::jit_stratum_advance_s4 as *const () as usize,
             packed_helpers::packed_try_insert as *const () as usize,

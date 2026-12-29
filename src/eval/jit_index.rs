@@ -611,11 +611,8 @@ const _: () = {
 
 /// Rust-managed owner of the JIT dedup hash table.
 ///
-/// All mutation happens exclusively in `update_jit_indices()` (called from
-/// `advance()`).  JIT-generated code reads the table through the embedded
-/// `handle` field but **never writes to it**, so the `entries` pointer loaded
-/// at rule-variant function entry is stable for the entire duration of that
-/// call.
+/// Generated probes reload the handle before reading a candidate. Rust
+/// insertions can grow the table, invalidating any previous entries pointer.
 pub struct JitDedupTable {
     /// Flat slot storage; stride = arity + 1 u32s per slot.
     entries_vec: Vec<u32>,
@@ -685,7 +682,7 @@ impl JitDedupTable {
         }
     }
 
-    /// Probe then insert atomically. Returns true if new (inserted), false if duplicate.
+    /// Probe and insert under exclusive access. Returns true if new (inserted), false if duplicate.
     ///
     /// May reallocate; updates `handle.entries` in place so the stable handle address
     /// remains valid for JIT code that reloads from the handle on each invocation.
@@ -699,6 +696,10 @@ impl JitDedupTable {
                 let base = slot * self.stride;
                 let h = self.entries_vec[base];
                 if h == JITDEDUP_EMPTY {
+                    if !self.needs_growth() {
+                        self.write_slot(base, hash, packed);
+                        return true;
+                    }
                     break;
                 }
                 if h == hash && self.entries_vec[base + 1..base + self.stride] == *packed {
@@ -707,21 +708,15 @@ impl JitDedupTable {
                 slot = (slot + 1) & mask;
             }
         }
-        // Not found — grow if needed then insert.
-        self.maybe_grow();
-        let cap = self.handle.cap as usize;
-        let mask = cap - 1;
-        let mut slot = (hash as usize) & mask;
-        loop {
-            let base = slot * self.stride;
-            if self.entries_vec[base] == JITDEDUP_EMPTY {
-                self.entries_vec[base] = hash;
-                self.entries_vec[base + 1..base + self.stride].copy_from_slice(packed);
-                self.count += 1;
-                return true;
-            }
-            slot = (slot + 1) & mask;
-        }
+        // Only a first allocation or a resize invalidates the vacancy.
+        self.insert(hash, packed);
+        true
+    }
+
+    fn write_slot(&mut self, base: usize, hash: u32, packed: &[u32]) {
+        self.entries_vec[base] = hash;
+        self.entries_vec[base + 1..base + self.stride].copy_from_slice(packed);
+        self.count += 1;
     }
 
     /// Reset to empty without deallocating. Handle address and capacity are preserved.
@@ -758,22 +753,24 @@ impl JitDedupTable {
         loop {
             let base = slot * self.stride;
             if self.entries_vec[base] == JITDEDUP_EMPTY {
-                self.entries_vec[base] = hash;
-                self.entries_vec[base + 1..base + self.stride].copy_from_slice(packed);
-                self.count += 1;
+                self.write_slot(base, hash, packed);
                 return;
             }
             slot = (slot + 1) & mask;
         }
     }
 
+    fn needs_growth(&self) -> bool {
+        // Capacities are powers of two. Grow above 75% occupancy.
+        let cap = self.handle.cap as usize;
+        self.count >= cap - cap.div_ceil(4)
+    }
+
     #[inline(always)]
     fn maybe_grow(&mut self) {
-        // Use handle.cap instead of entries_vec.len() / stride to avoid the division.
-        let cur_cap = self.handle.cap as usize;
-        // Grow when load factor > 75 %.
-        if cur_cap == 0 || (self.count + 1) * 4 > cur_cap * 3 {
-            self.rehash(if cur_cap == 0 { 16 } else { cur_cap * 2 });
+        if self.needs_growth() {
+            let cap = self.handle.cap as usize;
+            self.rehash(if cap == 0 { 16 } else { cap * 2 });
         }
     }
 

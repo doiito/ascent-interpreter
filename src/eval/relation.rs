@@ -7,6 +7,10 @@
 //! (with the `specialized` feature) a `PackedStorage` for relations
 //! whose columns are all u32-representable.
 
+#[path = "column_index.rs"]
+mod column_index;
+pub(crate) use column_index::ColumnIndices;
+
 use std::hash::{Hash, Hasher};
 
 use hashbrown::HashTable;
@@ -76,7 +80,7 @@ pub struct RelationStorage {
     /// Set version of recent for O(1) membership checks.
     pub(crate) recent_set: FxHashSet<usize>,
     /// Per-column index: (column, value) → list of tuple indices.
-    pub(crate) indices: Vec<FxHashMap<Value, Vec<usize>>>,
+    pub(crate) indices: ColumnIndices<Value>,
     /// Per-column index for recent tuples only (rebuilt on advance).
     pub(crate) recent_col_indices: Vec<FxHashMap<Value, Vec<usize>>>,
     /// Number of columns.
@@ -98,7 +102,7 @@ impl Default for RelationStorage {
             delta: Vec::new(),
             recent: Vec::new(),
             recent_set: FxHashSet::default(),
-            indices: Vec::new(),
+            indices: ColumnIndices::new(0, false),
             recent_col_indices: Vec::new(),
             arity: 0,
             is_lattice: false,
@@ -123,7 +127,7 @@ impl RelationStorage {
             delta: Vec::new(),
             recent: Vec::new(),
             recent_set: FxHashSet::default(),
-            indices: (0..arity).map(|_| FxHashMap::default()).collect(),
+            indices: ColumnIndices::new(arity, is_lattice),
             recent_col_indices: (0..arity).map(|_| FxHashMap::default()).collect(),
             arity,
             is_lattice,
@@ -197,9 +201,7 @@ impl RelationStorage {
 
         // New tuple: append to flat buffer
         let idx = self.count;
-        for (col, val) in tuple.iter().enumerate() {
-            self.indices[col].entry(val.clone()).or_default().push(idx);
-        }
+        self.indices.append(&tuple, idx);
         self.data.extend(tuple);
         self.source_tags.push(source);
         self.count += 1;
@@ -236,10 +238,7 @@ impl RelationStorage {
                     std::mem::replace(&mut self.data[idx * arity + last_col], joined.clone());
 
                 // Update the last-column index
-                if let Some(entries) = self.indices[last_col].get_mut(&old_val) {
-                    entries.retain(|&i| i != idx);
-                }
-                self.indices[last_col].entry(joined).or_default().push(idx);
+                self.indices.replace_lattice(&old_val, joined, idx);
 
                 // Update source to the latest writer
                 self.source_tags[idx] = source;
@@ -254,9 +253,7 @@ impl RelationStorage {
         } else {
             // New key: insert fresh tuple
             let idx = self.count;
-            for (col, val) in tuple.iter().enumerate() {
-                self.indices[col].entry(val.clone()).or_default().push(idx);
-            }
+            self.indices.append(&tuple, idx);
 
             // Insert into key_index
             let data_ref = &self.data;
@@ -318,10 +315,7 @@ impl RelationStorage {
 
     /// Look up tuples matching a value in the given column.
     pub fn lookup(&self, col: usize, value: &Value) -> &[usize] {
-        self.indices
-            .get(col)
-            .and_then(|idx| idx.get(value))
-            .map_or(&[], Vec::as_slice)
+        self.indices.lookup(&self.data, col, value)
     }
 
     /// Look up only recent tuples matching a value in the given column.
@@ -406,9 +400,7 @@ impl RelationStorage {
         self.delta.clear();
         self.recent.clear();
         self.recent_set.clear();
-        for idx in &mut self.indices {
-            idx.clear();
-        }
+        self.indices = ColumnIndices::new(self.arity, self.is_lattice);
         for idx in &mut self.recent_col_indices {
             idx.clear();
         }
@@ -482,8 +474,7 @@ impl RelationStorage {
         let mut new_data = Vec::with_capacity(self.data.len());
         let mut new_sources = Vec::with_capacity(self.source_tags.len());
         let mut new_dedup = HashTable::new();
-        let mut new_indices: Vec<FxHashMap<Value, Vec<usize>>> =
-            (0..arity).map(|_| FxHashMap::default()).collect();
+        let mut new_indices = ColumnIndices::new(arity, self.is_lattice);
         let mut new_key_index = HashTable::new();
         let mut new_count = 0;
 
@@ -497,9 +488,7 @@ impl RelationStorage {
             new_data.extend_from_slice(tuple);
             new_sources.push(self.source_tags[i]);
 
-            for (col, val) in tuple.iter().enumerate() {
-                new_indices[col].entry(val.clone()).or_default().push(idx);
-            }
+            new_indices.append(tuple, idx);
 
             let hash = hash_tuple(tuple);
             new_dedup.insert_unique(hash, idx, |&j| {
@@ -711,6 +700,17 @@ impl Relation {
         (0..count).map(move |i| &data[i * arity..(i + 1) * arity])
     }
 
+    /// Number of full interpreter column indices currently built.
+    /// Excludes deduplication, recent rows and native JIT indices.
+    pub fn indexed_columns(&self) -> usize {
+        match self {
+            Relation::Generic(r) => r.indices.initialized(),
+            #[cfg(feature = "specialized")]
+            Relation::Packed(p) => p.indices.initialized(),
+        }
+    }
+
+    /// Return matching row positions, building the column on its first lookup.
     pub fn lookup(&self, col: usize, value: &Value) -> &[usize] {
         match self {
             Relation::Generic(r) => r.lookup(col, value),

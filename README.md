@@ -4,7 +4,7 @@ Parse and evaluate [Ascent](https://github.com/s-arash/ascent) Datalog rules at 
 
 [doiito/ascent-interpreter](https://github.com/doiito/ascent-interpreter) is maintained independently from its origin, [pterror/ascent-interpreter](https://github.com/pterror/ascent-interpreter). This repository owns its roadmap, tests and releases. The shared history and licensing remain intact. The reference for language comparisons is [Ascent 0.8.1](https://docs.rs/ascent/0.8.1/ascent/).
 
-**Release status.** This is a development candidate. The [current inventory](scripts/targets.tsv) requires 483 full-feature, 344 interpreter-only and 195 ASan integration tests. The two functional inventories run on native x86-64 and ARM64 under QEMU. The sanitizer suite runs on x86-64 with leak detection. [Validation history](docs/requirements/history.md) preserves results by revision, including the latest paired performance failure on a shared host. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware.
+**Release status.** This is a development candidate. The [current inventory](scripts/targets.tsv) requires 490 full-feature, 351 interpreter-only and 202 ASan integration tests. The two functional inventories run on native x86-64 and ARM64 under QEMU. The sanitizer suite runs on x86-64 with leak detection. [Validation history](docs/requirements/history.md) preserves results by revision, including the latest variability failure on a shared host. Production approval still requires a reviewed baseline and stable measurements on dedicated hardware.
 
 The [documentation overview](docs/index.md) links the [CLI guide](docs/guide/getting-started.md), [Rust embedding guide](docs/guide/embedding.md) and [execution architecture](docs/reference/architecture.md).
 
@@ -94,7 +94,9 @@ This WASI Preview 1 build runs the single-threaded interpreter. Native JIT and m
 ## Changes in this fork
 
 - **Linux x86-64 and AArch64 JIT.** Shared validation and caching, architecture-specific machine code with dynasmrt 5.1.0, sorted intersections, indexed joins and fully bound anti-joins up to eight columns. AArch64 batches output before committing a round. x86-64 retains native projections and AVX2 paths. Invalid integer divisions and shifts skip the affected result. Short-circuiting is preserved.
-- **Lower cold-start costs.** x86-64 selects one executable entry per accepted stratum. Scans skip unused indices and later probes build the indices they need. Both emitters use the entire stratum's write set to identify recursive inputs, including mutually recursive heads.
+- **Cold JIT compilation.** Both backends classify recursive inputs once per cache miss using the entire stratum's writes. x86-64 reuses that classification when choosing an entry and emitting delta variants. Each accepted stratum retains one entry.
+- **On-demand column indices.** Scans and membership tests avoid building full interpreter column maps. The first lookup builds the requested column. Later writes maintain it. `Relation::indexed_columns()` reports the count, excluding recent rows, deduplication and JIT indices. Lattice value columns stay indexed to preserve replacement order.
+- **Recursive JIT joins.** On x86-64, a linear recursive inner probe can defer full-index updates until its next full pass. A self-join keeps both delta directions. Packed scans protect the outer cursor from variable writes and reload wide-row addresses after possible growth.
 - **Compact and parallel joins.** Eligible interpreted joins over binary i32 relations use contiguous neighbor lists. Workers divide the estimated probe work and can share a single high-degree key while preserving serial result order. Full packed inputs are borrowed directly. The default is one worker.
 - **Predictable fallback.** Unsupported strata run in the interpreter. Use `--jit-stats`, REPL `:jit` or `Engine::jit_stats()` to see the most recent execution, cache hits and rejection reasons. The executed count includes cache hits. Input facts do not inflate rejection counts.
 - **Bounded code reuse.** Independent engines can share a compiler. The default ceiling is 256 cache entries. Once full, it serves existing entries and declines new ones. The x86-64 backend now embeds the tuple set descriptor directly in each relation, eliminating a per-build allocation leak. This cache limit controls entry count only. Tuple storage, indices, compiler metadata and transient results still require a host memory budget.
@@ -109,15 +111,28 @@ This WASI Preview 1 build runs the single-threaded interpreter. Native JIT and m
 
 The interpreter also supports stratified negation, disjunction, generators, lattices with `Dual`, registered custom types and optional Serde integration. See the [compatibility matrix](docs/requirements/ascent-compatibility.md) for exact coverage, aggregate type differences and deferred work. General-purpose parallel execution of arbitrary strata, arbitrary Rust expressions, arbitrary host macros and external BYODS storage are outside the current contract.
 
+### Paired JIT and interpreter measurements
+
+A diagnostic run against [47c9519](https://github.com/doiito/ascent-interpreter/commit/47c95193a7be957b80993065cd1e63ef70fbe1b6) used the same logical CPU and 20 samples per case. Times include fresh engine creation and input loading. Negative changes mean lower median times.
+
+| Workload | Interpreter | Cold JIT | Hot JIT |
+| --- | ---: | ---: | ---: |
+| 100-node closure | 472.06 µs (+4.78%) | 274.44 µs (−27.17%) | 219.08 µs (−20.42%) |
+| 20-node triangle detection | 73.19 µs (−28.63%) | 103.08 µs (+4.02%) | 45.43 µs (−15.96%) |
+
+**The stability gate failed.** Cold triangle relative median absolute deviation was 12.63% for the reference and 12.96% for the candidate, above the 10% limit. No physical core passed the idle check. The [validation record](docs/requirements/history.md#f14-性能证据) covers the full comparison, stage timings and earlier failures.
+
 ### Independent join measurements
 
-For four independent filtered joins with 8,192 left rows and 128 neighbors per key, the latest 20-sample run measured a median of 8.58 ms with one worker and 5.48 ms with four. Relative median absolute deviations were 1.5% and 6.8%. Smaller inputs and earlier runs varied more. Parallel dispatch remains opt-in.
+For four independent filtered joins with 8,192 left rows and 128 neighbors per key, a separate 20-sample run measured a median of 8.085 ms with one worker and 5.029 ms with four. Relative median absolute deviations were 2.6% and 11.5%. Parallel dispatch remains opt-in.
 
-The separate paired gate on this shared host **failed**. Closure interpretation and cold JIT regressed by 41.23% and 38.19% relative to the retained reference, exceeding the 15% budget. Both cases also exceeded 10% variability. The [complete record](docs/requirements/history.md) includes the first measurements, timing breakdown and limits of the comparison.
+### Allocator experiment
+
+We kept the release allocator unchanged. In a separate x86-64 experiment with four workers, mimalloc reduced median evaluation time on musl by 22.66% for uniform joins and 24.96% for large independent joins. Compared with the current GNU build using its system allocator, the musl + mimalloc build took longer across all four workloads when input loading, validation and teardown were included. For the large independent joins, median peak resident memory rose from 13.6 to 62.7 MiB. See the [four-build comparison](docs/requirements/history.md#分配器试验) for all 4,480 samples summarized by workload, variability and the limits of this shared-host experiment. The library leaves allocator selection to the embedding application.
 
 ### Skewed join measurements
 
-In a synthetic case, the first 1,024 of 4,096 left rows produced all 131,072 candidate pairs. The previous four-worker configuration fell back in all 20 runs. The current one completed all 20 without fallback. Median evaluation time fell from 17.185 to 1.192 ms. On the uniform workload the four-worker median moved from 2.222 to 2.107 ms. The skewed single-worker median rose by 1.4%. These shared-host results describe the tested workloads. See the [method and samples](docs/requirements/history.md#倾斜与均匀负载) for the full comparison.
+In a synthetic case, the first 1,024 of 4,096 left rows produced all 131,072 candidate pairs. The previous four-worker configuration fell back in all 20 runs. The revised partitioner completed all 20 without fallback. Median evaluation time fell from 17.185 to 1.192 ms. On the uniform workload the four-worker median moved from 2.222 to 2.107 ms. The skewed single-worker median rose by 1.4%. These shared-host results describe the tested workloads. See the [method and samples](docs/requirements/history.md#倾斜与均匀负载) for the full comparison.
 
 ### Earlier paired measurements
 
@@ -256,6 +271,7 @@ scripts/check.sh feature F10
 scripts/check.sh feature F12
 rustup target add wasm32-wasip1
 scripts/check.sh feature F13
+scripts/check.sh feature F14
 scripts/check.sh verified
 scripts/check.sh perf
 ```

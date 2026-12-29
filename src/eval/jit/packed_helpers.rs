@@ -104,7 +104,7 @@ pub unsafe extern "C" fn packed_count(rel: *const PackedStorage, use_recent: u32
 /// `rel` must point to a valid PackedStorage with non-empty packed_data.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn packed_data_ptr(rel: *const PackedStorage) -> *const u32 {
-    // SAFETY: The caller keeps the relation and its data stable until the scan ends.
+    // SAFETY: The relation is live. The emitter reloads this base after any possible append.
     let rel = unsafe { &*rel };
     rel.packed_data.as_ptr()
 }

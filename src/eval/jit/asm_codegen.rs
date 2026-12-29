@@ -37,9 +37,9 @@
 //!
 //! # Register use inside loop bodies
 //! All callee-saved registers survive `call` instructions:
-//!   r12 = outer loop end_ptr (use_recent0=true) or count (use_recent0=false)
-//!   r13 = outer loop current_ptr (advances by stride; use_recent0=true only)
-//!   r14 = outer loop counter i  (use_recent0=false only; free for vars when use_recent0=true)
+//!   r12 = outer count or native recent end pointer
+//!   r13 = recent pointer (packed indices or native rows), otherwise available
+//!   r14 = outer position, available only for pointer-based native recent scans
 //!   r15 = innermost active value-scan counter j (zero-extended u32)
 //!   rbx = innermost active data_ptr (or count in col-value mode)
 //!
@@ -58,7 +58,7 @@ use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 
 use rustc_hash::FxHashMap;
 
-use super::plan::{is_interned_literal, literal_i32_imm};
+use super::plan::{MAX_CLAUSES, RecursiveInputs, is_interned_literal, literal_i32_imm};
 use crate::eval::compiled::{
     CAggArg, CAggregation, CBinOp, CClause, CClauseArg, CCondition, CExpr, CHeadClause, CUnOp,
 };
@@ -127,7 +127,7 @@ fn var_slot(id: u32) -> i32 {
 /// Where a variable's value lives at JIT time.
 ///
 /// Register encoding uses the x86-64 ModRM register numbering:
-///   3 = rbx, 13 = r13.
+///   3 = rbx, 13 = r13, 14 = r14.
 /// Only callee-saved registers that are not already claimed by loop machinery
 /// may appear here (r12 is always loop-machinery; r13/r14 availability depends
 /// on use_recent0; r15 is clobbered during inner probes).
@@ -135,7 +135,7 @@ fn var_slot(id: u32) -> i32 {
 enum VarLoc {
     /// rbp-relative stack slot (existing behaviour).
     Stack(i32),
-    /// Callee-saved register (3=rbx, 13=r13).
+    /// Callee-saved register (3=rbx, 13=r13, 14=r14).
     Reg(u8),
 }
 
@@ -145,10 +145,8 @@ enum VarLoc {
 ///   fresh_cols), in ascending ID order.  These are "outer-stable": they are
 ///   written once in the outer loop body and must survive the entire inner loop.
 ///
-/// `use_recent0`: if true, the outer loop is pointer-based (r13 = current_ptr,
-///   r12 = end_ptr) and r14 is freed for variable assignment.  r13 is NOT
-///   available (occupied by the advancing loop pointer).
-///   If false, r14 is the loop counter (not available) and r13 is free.
+/// Native recent scans advance r13 directly. Packed recent scans need both
+/// the recent index pointer in r13 and the position in r14. Full scans use r14.
 ///
 /// `is_multi_clause`: if true (2+ clause rule) rbx is repurposed for the
 ///   innermost data_ptr and is NOT available for variable assignment.
@@ -158,6 +156,7 @@ fn compute_var_locs(
     var_count: usize,
     outer_fresh_ids: &[u32],
     use_recent0: bool,
+    use_jit_native: bool,
     is_multi_clause: bool,
 ) -> Vec<VarLoc> {
     // Start with everything on the stack.
@@ -165,28 +164,14 @@ fn compute_var_locs(
         .map(|id| VarLoc::Stack(var_slot(id)))
         .collect();
 
-    // Build the list of available registers, priority-ordered.
-    let mut available: Vec<u8> = Vec::new();
-
-    if use_recent0 {
-        // Outer loop is pointer-based: r13 = advancing current_ptr (not free),
-        // but r14 is freed (no longer used as counter).
-        available.push(14);
-    } else {
-        // r13 is free when we don't need it for the outer current_ptr.
-        // r14 is occupied as the counter for the index-based loop.
-        available.push(13);
-    }
-    if !is_multi_clause {
-        // For 1-clause rules, rbx is not used for data_ptr in a way
-        // that overlaps with variable lifetime, so it's free.
-        available.push(3);
-    }
-    // For multi-clause rules rbx is the innermost data_ptr so it must not
-    // be assigned to variables.
-
-    // Assign registers to outer-stable variables in ID order.
-    let mut reg_iter = available.into_iter();
+    // Assign only registers left free by this variant's loop machinery.
+    let mut reg_iter = [
+        (!use_recent0).then_some(13),
+        (use_recent0 && use_jit_native).then_some(14),
+        (!is_multi_clause).then_some(3),
+    ]
+    .into_iter()
+    .flatten();
     for &var_id in outer_fresh_ids {
         if let Some(reg) = reg_iter.next() {
             locs[var_id as usize] = VarLoc::Reg(reg);
@@ -1537,30 +1522,21 @@ fn emit_clause_level(
             // r15d = head (first node; r15 is callee-saved, survives pdptr call)
             dynasm!(asm; mov r15d, esi);
 
-            // For tuple_idx mode (arity > 2), load data_ptr into rbx once.
-            // (r11 already saved above so the call is safe.)
-            if !is_ll_col_value {
-                if p.use_jit_native {
-                    // Native path: reload scan_rels[flat_idx]->data (offset 0)
-                    dynasm!(asm
-                        ; mov rbx, [rbp + CTX_SLOT]         // native ctx
-                        ; mov rbx, [rbx]                    // scan_rels (offset 0)
-                        ; mov rbx, [rbx + flat_idx_i32]     // *mut JitRelData
-                        ; mov rbx, [rbx]                    // JitRelData.data @ 0
-                    );
-                } else {
-                    load_rel_rdi!(asm, p.rule_i, level);
-                    call_abs!(asm, p.pdptr);
-                    dynasm!(asm; mov rbx, rax);
-                }
-            }
-
             let inner_hdr = asm.new_dynamic_label();
             let inner_continue = asm.new_dynamic_label();
 
             dynasm!(asm; =>inner_hdr);
             // Sentinel check: 0xFFFFFFFF = end of chain.
             dynasm!(asm; cmp r15d, -1i32; je =>when_exhausted);
+
+            // A recursive head can grow packed_data while traversing this chain.
+            // Reload the tuple base after every write, before loading caller-saved
+            // node fields. The index itself is immutable until advance.
+            if !is_ll_col_value {
+                load_rel_rdi!(asm, p.rule_i, level);
+                call_abs!(asm, p.pdptr);
+                dynasm!(asm; mov rbx, rax);
+            }
 
             // Reload values_ptr (may have been clobbered by calls in the body).
             // Load node: node_addr = values_ptr + r15 * 8 (stride = 8 bytes)
@@ -1748,9 +1724,18 @@ fn emit_rule_variant(
         ids.sort_unstable();
         ids
     };
-    let var_locs = compute_var_locs(var_count, &outer_fresh_ids, use_recent0, is_multi_clause);
+    let var_locs = compute_var_locs(
+        var_count,
+        &outer_fresh_ids,
+        use_recent0,
+        use_jit_native,
+        is_multi_clause,
+    );
 
-    let use_recent_vec: Vec<bool> = (0..clauses.len()).map(|i| recent_idx == Some(i)).collect();
+    let mut use_recent = [false; MAX_CLAUSES];
+    if let Some(index) = recent_idx {
+        use_recent[index] = true;
+    }
 
     // Precompute NativeCtx array pointer cache for native path.
     // Caches total_rels, head_rels, head_total_rels from NativeCtx into stack slots
@@ -1803,7 +1788,7 @@ fn emit_rule_variant(
         clauses,
         heads,
         rule_conds,
-        use_recent: &use_recent_vec,
+        use_recent: &use_recent,
         is_rec: mutable,
         var_count,
         max_head_arity,
@@ -1844,6 +1829,7 @@ fn emit_rule_variant(
 #[allow(clippy::too_many_arguments)]
 fn codegen_stratum_asm_inner(
     rules: &[AsmRuleRef<'_>],
+    mutable: &[RecursiveInputs],
     var_count: usize,
     advance_addr: usize,
     packed_try_insert_addr: usize,
@@ -1990,22 +1976,6 @@ fn codegen_stratum_asm_inner(
         // since we need the total-scan to process all existing facts on the first evaluation.
     }
 
-    // Only inputs written by this stratum can change after its full pass.
-    // Mutual recursion must consider every rule's heads.
-    let mutable: Vec<Vec<bool>> = rules
-        .iter()
-        .map(|(clauses, ..)| {
-            clauses
-                .iter()
-                .map(|clause| {
-                    rules
-                        .iter()
-                        .flat_map(|r| r.1.iter())
-                        .any(|head| head.relation == clause.relation)
-                })
-                .collect()
-        })
-        .collect();
     // Full variants
     for (rule_i, (clauses, heads, conds, nots, aggs)) in rules.iter().enumerate() {
         let icmp = intern_cmps.get(rule_i).unwrap_or(&EMPTY_INTERN_CMP);
@@ -2111,11 +2081,11 @@ fn codegen_stratum_asm_inner(
 /// Old (non-native) entry point: uses `packed_count`/`packed_data_ptr`/`packed_recent_ptr`
 /// callbacks and the `StratumStage4Ctx` context.
 ///
-/// `rules` is a 4-tuple per rule: `(clauses, heads, conditions, not_clauses)`.
 /// Not-clauses are anti-join checks emitted before head insertion.
 #[allow(clippy::too_many_arguments)]
 pub fn codegen_stratum_asm(
     rules: &[AsmRuleRef<'_>],
+    mutable: &[RecursiveInputs],
     var_count: usize,
     advance_s4_addr: usize,
     packed_try_insert_addr: usize,
@@ -2126,6 +2096,7 @@ pub fn codegen_stratum_asm(
 ) -> Result<AsmStratum, String> {
     codegen_stratum_asm_inner(
         rules,
+        mutable,
         var_count,
         advance_s4_addr,
         packed_try_insert_addr,
@@ -2150,18 +2121,15 @@ pub fn codegen_stratum_asm(
 /// Note: negation clauses are NOT supported in the native path. Rules with negation
 /// cause the native compile to fail, falling back to the non-native asm path.
 pub fn codegen_stratum_asm_native(
-    rules: &[(&[CClause], &[CHeadClause], &[CExpr])],
+    rules: &[AsmRuleRef<'_>],
+    mutable: &[RecursiveInputs],
     var_count: usize,
     advance_native_addr: usize,
     intern_cmps: &[InternCmp],
 ) -> Result<AsmStratum, String> {
-    // Native path has no negation support; wrap 3-tuples with empty not-slices.
-    let rules_with_nots: Vec<AsmRuleRef<'_>> = rules
-        .iter()
-        .map(|(c, h, e)| (*c, *h, *e, &[] as &[CAggregation], &[] as &[CAggregation]))
-        .collect();
     codegen_stratum_asm_inner(
-        &rules_with_nots,
+        rules,
+        mutable,
         var_count,
         advance_native_addr,
         0, // packed_try_insert_addr unused in native path (Step 5)

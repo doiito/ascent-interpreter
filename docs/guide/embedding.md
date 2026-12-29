@@ -418,3 +418,7 @@ Exceeding the per-stratum bound returns `EvalError::IterationLimitExceeded`. For
 ### Registered sources
 
 Use `SourceRegistry::register("graph::paths", body)` to register declarations and rules, then call `registry.parse("include_source!(graph::paths);")`. Paths are resolved only in that registry. Duplicate names, missing fragments, nested includes and conflicting relation declarations are errors. See the [compatibility matrix](../requirements/ascent-compatibility.md) for the tested subset.
+
+## Inspecting full column indices
+
+After `engine.materialize()`, use `engine.relation("path").unwrap().indexed_columns()` to inspect a declared relation. Iteration and membership queries leave unused columns unindexed. A first `lookup` on a valid column can scan the whole relation and allocate a map. Repeated lookups reuse it. Retraction that renumbers rows discards the maps. The count excludes native and recent indices, as well as the membership table. A lattice maintains its value column even before the first query. Include index memory in the host's memory limit.

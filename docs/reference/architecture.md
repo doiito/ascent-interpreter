@@ -182,14 +182,9 @@ This avoids redundant re-derivation of existing tuples.
 
 ### Relation Storage
 
-Each relation is backed by a `RelationStorage` with:
+A `Relation` uses a flat buffer of generic values or packed words. A separate table checks tuple membership. Row numbers in `delta` and `recent` identify changes between rounds.
 
-- `tuples: Vec<Tuple>` — all tuples in insertion order
-- `seen: HashSet<Tuple>` — deduplication set (non-lattice relations)
-- `delta` / `recent` — index sets tracking new tuples for semi-naive iteration
-- `indices: Vec<HashMap<Value, Vec<usize>>>` — per-column hash index for O(1) join lookups
-
-When a clause has a bound variable in some column, the engine uses the corresponding column index to find matching tuples directly instead of scanning the full relation.
+Each full interpreter column starts with an empty `OnceLock`, except the value column of a lattice. A lookup initializes its map from the synchronized rows in insertion order. Later writes update initialized maps. Retraction that changes row positions invalidates all maps. A lattice updates its value bucket on every winning replacement, preserving the order of those writes. A packed JIT append joins the interpreter view during materialization.
 
 ### Lattice Semantics
 
@@ -222,7 +217,7 @@ Integer literals without a suffix default to `i32`, matching Rust convention.
 
 - **Negation lowered to aggregation.** `!rel(x)` becomes `agg () = not() in rel(x)` during IR lowering, so the evaluator only needs one code path for both aggregation and negation.
 
-- **Per-column hash indices.** Every relation maintains a hash index on every column. This makes join lookups O(1) in the common case at the cost of extra memory and insertion time.
+- **Per-column hash indices.** A first lookup scans the synchronized rows once. Further lookups have expected constant key search time plus the cost of visiting the matches.
 
 - **SCC-based stratification.** Rules are grouped into strongly connected components and topologically sorted. Each component runs to fixpoint before dependent components begin, ensuring aggregation and negation see complete inputs.
 
@@ -275,7 +270,9 @@ Run `scripts/check.sh perf` for transitive closure and triangle detection. The r
 
 ### Cold compilation and interpreted joins
 
-The x86-64 backend retains one entry and a matching frame layout for each compiled stratum. A recursive inner probe, negation or aggregate selects the packed entry. Eligible direct projections use the native entry. Packed scans populate only the probed columns. A projection can acquire indices later when its relation becomes an inner input. Both emitters select delta variants from the union of head relations in the stratum.
+The x86-64 backend retains one entry and a matching frame layout for each compiled stratum. A recursive inner probe, negation or aggregate selects the packed entry. Eligible direct projections use the native entry. Packed scans populate only the probed columns. A projection can acquire indices later when its relation becomes an inner input. Both emitters classify recursive inputs once per cache miss from the union of all heads. A single head needs only a name comparison. Larger strata use a temporary set of relation names.
+
+On x86-64, a single rule with one head and two positive clauses can defer updates to a full inner index when only the inner clause is recursive and binds a new variable. Each later variant reads recent rows. Before the next full scan, the engine indexes any deferred tail. Self-joins also use an outer delta variant and keep their full indices current. A packed recent scan reserves both the row index pointer and its position. Wide recursive probes reload the tuple base before each access because a head insertion can move the buffer.
 
 When the JIT declines a stratum, the interpreter can evaluate eligible binary i32 joins over immutable snapshots. A compact adjacency index groups neighbors by key, using direct offsets for dense ranges and a key map for sparse ones. Full packed binary i32 inputs are borrowed as pairs of words and converted back to signed integers before comparisons. Workers never receive an engine or a mutable relation. For parallel scans, cumulative neighbor counts in blocks of 256 rows locate partition boundaries, even within one row. Unmatched left rows each count as one slot.
 

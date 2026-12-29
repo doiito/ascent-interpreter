@@ -80,6 +80,12 @@
 | F13-02 | 跨层并行 | 部分 | parallel_strata_preserve_order_and_share_read_only_inputs | 仅全量、相邻独立、非递归且恰含两个正向输入的紧凑连接层 |
 | F13-03 | 程序内宏展开 | 部分 | nested_macro_heads_and_bodies_reach_native_execution | 显式参数，限额展开，禁止隐式捕获与过程宏 |
 | F13-04 | 大层基准与缓存隔离 | 已验证 | large_recursive_layer_isolates_changes_and_rejects_zero_capacity | 单入口冷编译、热复用、同层变更、整层回退及代码字节 |
+| F14-01 | 全量列按需索引 | 已验证 | scan_only_columns_build_on_first_lookup | 格值列保留更新顺序，延迟物化不重复写入 |
+| F14-02 | 线性递归差量索引 | 已验证 | linear_inner_probes_rejoin_the_full_index | 仅右侧唯一递归探测延后更新全量索引 |
+| F14-03 | 紧凑元组去重 | 已验证 | collisions_and_growth_preserve_unique_rows | 冲突、增长、重复与清空 |
+| F14-04 | 递归自连接 | 已验证 | self_join_variants_keep_complete_indices | 外层差量游标独占寄存器，内层全量及时更新 |
+| F14-05 | 宽行递归写入 | 已验证 | recursive_wide_rows_survive_packed_growth | 三列递归写入扩容后按行核对 |
+| F14-06 | 冷编译递归输入分类 | 已验证 | mutually_recursive_heads_drive_each_other | 两端共用整层写集，变体覆盖相互依赖的生产者 |
 
 ## F05 候选需求与升级条件
 

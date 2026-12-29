@@ -13,7 +13,7 @@ fn eligible(rule: &CRule) -> Result<(), &'static str> {
         match item {
             CBodyItem::Clause(clause) => {
                 clauses += 1;
-                if clauses > 4 {
+                if clauses > MAX_CLAUSES {
                     return Err("more than 4 clause body items");
                 }
                 for arg in &clause.args {
@@ -179,6 +179,41 @@ pub(crate) fn literal_i32_imm(v: &Value) -> Option<i32> {
 /// Lt/Le/Gt/Ge — intern IDs reflect insertion order, not semantic order).
 pub(crate) fn is_interned_literal(e: &CExpr) -> bool {
     matches!(e, CExpr::Literal(Value::Interned(..)))
+}
+
+pub(super) const MAX_CLAUSES: usize = 4;
+pub(super) type RecursiveInputs = [bool; MAX_CLAUSES];
+
+/// Classify every positive input once on a cache miss. The write set spans
+/// all heads in the SCC, including heads of other rules. Validation bounds
+/// each rule to MAX_CLAUSES before either emitter is called.
+pub(super) fn recursive_inputs(rules: &[Rule]) -> Vec<RecursiveInputs> {
+    let single = match rules {
+        [rule] if rule.heads.len() == 1 => Some(rule.heads[0].relation.as_str()),
+        _ => None,
+    };
+    let mut writes = rustc_hash::FxHashSet::default();
+    if single.is_none() {
+        writes.extend(
+            rules
+                .iter()
+                .flat_map(|r| &r.heads)
+                .map(|h| h.relation.as_str()),
+        );
+    }
+    rules
+        .iter()
+        .map(|rule| {
+            let mut flags = [false; MAX_CLAUSES];
+            for (flag, clause) in flags.iter_mut().zip(&rule.clauses) {
+                *flag = match single {
+                    Some(name) => name == clause.relation,
+                    None => writes.contains(clause.relation.as_str()),
+                };
+            }
+            flags
+        })
+        .collect()
 }
 
 pub(super) struct Rule {

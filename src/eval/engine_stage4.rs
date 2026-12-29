@@ -108,6 +108,21 @@ impl Engine {
                 }
             }
         }
+        // The packed emitter runs the full variant once. In this shape its
+        // only subsequent variant probes the right-hand recent rows. A self
+        // join also has a left-delta variant and still needs the full index.
+        let recent_only = if let [rule] = rules
+            && let [head] = rule.heads.as_slice()
+            && let [CBodyItem::Clause(left), CBodyItem::Clause(right)] = rule.body.as_slice()
+            && left.relation != head.relation
+            && right.relation == head.relation
+            && !right.bound_cols.is_empty()
+            && !right.fresh_cols.is_empty()
+        {
+            Some(right.relation.as_str())
+        } else {
+            None
+        };
         for name in heads {
             if let Some(Relation::Packed(ps)) = self.relations.get_mut(name) {
                 ps.jit_is_sink = !strat.program_reads.contains(name);
@@ -122,7 +137,7 @@ impl Engine {
                 ps.jit_is_edb = !heads.contains(name);
                 ps.jit_is_sink = false;
                 if matches!(functions, Entry::Packed(_)) {
-                    ps.prepare_probes(cols);
+                    ps.prepare_probes(cols, recent_only != Some(name));
                 }
             }
         }
@@ -157,6 +172,7 @@ impl Engine {
                                     jit.tuple_count_hints.get(head.relation.as_str())
                                     && let Some(Relation::Packed(ps)) =
                                         self.relations.get_mut(&head.relation)
+                                    && ps.jit_refresh_full
                                 {
                                     for &col in &ps.jit_probe_cols {
                                         ps.jit_indices[col].reserve(count_hint as usize);

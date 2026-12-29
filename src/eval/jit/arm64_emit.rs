@@ -52,6 +52,7 @@ pub(super) fn compile(
         ; add x26, x20, x9
         ; mov x25, x26
     );
+    let recursive = plan::recursive_inputs(rules);
     let recent_loop = asm.new_dynamic_label();
     let exit = asm.new_dynamic_label();
     for recent in [false, true] {
@@ -71,12 +72,8 @@ pub(super) fn compile(
                 relations,
             };
             if recent {
-                for (level, clause) in rule.clauses.iter().enumerate() {
-                    if rules
-                        .iter()
-                        .flat_map(|r| &r.heads)
-                        .any(|h| h.relation == clause.relation)
-                    {
+                for (level, &writes) in recursive[index].iter().enumerate() {
+                    if writes {
                         emitter.variant(Some(level))?;
                     }
                 }
